@@ -26,6 +26,7 @@ jobs:
         with:
           submodules: "recursive"
           lfs: true
+          persist-credentials: false
       - name: Setup Node.js
         uses: actions/setup-node@v7.1.0
         if: ${{ steps.release.outputs.release_created }}
