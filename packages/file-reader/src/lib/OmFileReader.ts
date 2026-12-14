@@ -17,6 +17,7 @@ export class OmFileReader {
   private wasm: WasmModule;
   private variable: number | null;
   private variableDataPtr: number | null;
+  private dimensions?: number[];
   private metadataCache: Map<string, OffsetSize | null>;
 
   constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
@@ -98,6 +99,7 @@ export class OmFileReader {
     try {
       this.wasm.HEAPU8.set(variableData, variableDataPtr);
       const variable = this.initVariable(variableDataPtr, variableData.length);
+      this.dimensions = undefined;
       this.variable = variable;
       this.variableDataPtr = variableDataPtr;
     } catch (error) {
@@ -144,14 +146,19 @@ export class OmFileReader {
   }
 
   getDimensions(): number[] {
+    return this.variableDimensions().slice();
+  }
+
+  private variableDimensions(): readonly number[] {
+    if (this.dimensions) return this.dimensions;
     if (this.variable === null) throw new Error("Reader not initialized");
 
     const count = Number(this.wasm.om_variable_get_dimensions_count(this.variable));
     const dimensionsPtr = this.wasm.om_variable_get_dimensions_ptr(this.variable);
 
-    // Create view directly into WASM memory
-    const int64View = new BigInt64Array(this.wasm.HEAPU8.buffer, dimensionsPtr, count);
-    return Array.from(int64View, (bigIntVal) => Number(bigIntVal));
+    // Own the values so they survive WASM memory growth.
+    this.dimensions = Array.from(new BigInt64Array(this.wasm.HEAPU8.buffer, dimensionsPtr, count), Number);
+    return this.dimensions;
   }
 
   getChunkDimensions(): number[] {
@@ -513,14 +520,6 @@ export class OmFileReader {
       throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
     }
 
-    const nDims = ranges.length;
-    const fileDims = this.getDimensions();
-
-    // Validate dimension counts
-    if (fileDims.length !== nDims) {
-      throw new Error(`Mismatched dimensions: file has ${fileDims.length}, request has ${nDims}`);
-    }
-
     // Verify output size before starting
     const totalElements = ranges.reduce((acc, r) => acc * Number(r.end - r.start), 1);
     if (output.length < totalElements) {
@@ -647,7 +646,7 @@ export class OmFileReader {
     if (this.variable === null) throw new Error("Reader not initialized");
 
     const nDims = ranges.length;
-    const fileDims = this.getDimensions();
+    const fileDims = this.variableDimensions();
 
     if (fileDims.length !== nDims) {
       throw new Error(`Mismatched dimensions: file has ${fileDims.length}, request has ${nDims}`);
@@ -820,5 +819,7 @@ export class OmFileReader {
       this.variableDataPtr = null;
     }
     this.variable = null;
+    this.dimensions = undefined;
+    this.metadataCache.clear();
   }
 }

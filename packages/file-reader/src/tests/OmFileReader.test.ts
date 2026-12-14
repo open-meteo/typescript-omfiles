@@ -86,6 +86,14 @@ describe("OmFileReader", () => {
     expect(dimensions2).toStrictEqual([5, 5]);
   });
 
+  it("isolates cached dimensions from callers and clears them on disposal", async () => {
+    await reader.initialize();
+    reader.getDimensions()[0] = 1;
+    expect(reader.getDimensions()).toEqual([5, 5]);
+    reader.dispose();
+    expect(() => reader.getDimensions()).toThrow("Reader not initialized");
+  });
+
   // Test getting chunk dimensions
   it("should correctly report chunk dimensions", async () => {
     await reader.initialize();
