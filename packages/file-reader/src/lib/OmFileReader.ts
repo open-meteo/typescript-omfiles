@@ -35,13 +35,16 @@ export class OmFileReader {
   private storage = 0;
   private variableSize = 0;
   private dimensions?: number[];
-  private metadataCache: Map<string, OffsetSize | null>;
+  private children?: {
+    byName: Map<string, OffsetSize>;
+    next: number;
+    pending?: Promise<Uint8Array>;
+  };
 
   constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
     this.backend = backend;
     this.wasm = wasm ?? getWasmModule();
     this.variable = null;
-    this.metadataCache = new Map();
   }
 
   /**
@@ -177,39 +180,44 @@ export class OmFileReader {
    * Searches direct children by name. Does not search recursively.
    */
   async getChildByName(name: string): Promise<OmFileReader | null> {
-    // Check cache first
-    const cachedMetadata = this.metadataCache.get(name);
-    if (cachedMetadata === null) {
-      return null;
-    }
-    if (cachedMetadata) {
-      return await this.initChildFromOffsetSize(cachedMetadata);
-    }
-
-    // Search through children and cache metadata
-    const numChildren = this.numberOfChildren();
-    for (let i = 0; i < numChildren; i++) {
-      const metadata = this._getChildMetadata(i);
-      if (metadata) {
-        const child = await this.initChildFromOffsetSize(metadata);
-        let keepChild = false;
+    const count = this.numberOfChildren();
+    const children = (this.children ??= { next: 0, byName: new Map<string, OffsetSize>() });
+    // Share the scan, never a disposable reader. Only the caller that started
+    // the fetch indexes it. Other callers resume with the updated name map.
+    let candidate: OmFileReader | undefined;
+    try {
+      while (children === this.children) {
+        const cached = children.byName.get(name);
+        if (cached) return this.initChildFromOffsetSize(cached);
+        if (children.next === count) return null;
+        if (children.pending) {
+          await children.pending;
+          continue;
+        }
+        const location = this._getChildMetadata(children.next);
+        if (!location) throw new Error("Invalid child metadata");
+        children.pending = this.getBytes(location.offset, location.size);
         try {
-          const childName = child.getName();
-          if (childName) {
-            this.metadataCache.set(childName, metadata);
-            if (childName === name) {
-              keepChild = true;
-              return child;
-            }
+          const data = await children.pending;
+          if (children !== this.children) break;
+          candidate ??= new OmFileReader(this.backend, this.wasm);
+          candidate.loadVariable(data);
+          const found = candidate.getName();
+          if (found && !children.byName.has(found)) children.byName.set(found, location);
+          children.next++;
+          if (found === name) {
+            const match = candidate;
+            candidate = undefined;
+            return match;
           }
         } finally {
-          if (!keepChild) child.dispose();
+          children.pending = undefined;
         }
       }
+      throw new Error("Reader changed during child lookup");
+    } finally {
+      candidate?.dispose();
     }
-    // also remember invalid names
-    this.metadataCache.set(name, null);
-    return null;
   }
 
   async initChildFromOffsetSize(offsetSize: OffsetSize): Promise<OmFileReader> {
@@ -451,6 +459,6 @@ export class OmFileReader {
     this.variable = null;
     this.variableSize = 0;
     this.dimensions = undefined;
-    this.metadataCache.clear();
+    this.children = undefined;
   }
 }

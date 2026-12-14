@@ -224,6 +224,41 @@ describe("OmFileReader hierarchical file navigation", () => {
     await backend.close();
   });
 
+  it("indexes each child once across concurrent and unsuccessful lookups", async () => {
+    const group = (await reader.getChildByName("all_types"))!;
+    const reads = vi.spyOn(backend, "getBytes");
+    try {
+      const [a, b] = await Promise.all([group.getChildByName("int8_scalar"), group.getChildByName("uint8_scalar")]);
+      expect(a?.getName()).toBe("int8_scalar");
+      expect(b?.getName()).toBe("uint8_scalar");
+      a?.dispose();
+      b?.dispose();
+      expect(await group.getChildByName("missing")).toBeNull();
+      expect(await group.getChildByName("another miss")).toBeNull();
+      expect(reads).toHaveBeenCalledTimes(group.numberOfChildren());
+      const [first, second] = await Promise.all([group.getChildByName("int8_scalar"), group.getChildByName("int8_scalar")]);
+      first?.dispose();
+      expect(second?.readScalar(OmDataType.Int8)).toBe(-8);
+      second?.dispose();
+    } finally {
+      group.dispose();
+    }
+  });
+
+  it("retries failed scans and discards pending metadata after disposal", async () => {
+    const reads = vi.spyOn(backend, "getBytes").mockRejectedValueOnce(new Error("read failed"));
+    await expect(reader.getChildByName("child_0")).rejects.toThrow("read failed");
+    const child = await reader.getChildByName("child_0");
+    expect(child?.getName()).toBe("child_0");
+    child?.dispose();
+    expect(reads).toHaveBeenCalledTimes(2);
+    const pending = reader.getChildByName("missing");
+    reader.dispose();
+    await expect(pending).rejects.toThrow("Reader changed");
+    await reader.initialize();
+    expect(await reader.getChildByName("missing")).toBeNull();
+  });
+
   it("should find nodes by path", async () => {
     // Test finding at different levels
     const child_0 = await reader.findByPath("child_0");
