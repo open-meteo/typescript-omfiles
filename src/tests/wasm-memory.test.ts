@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
 import { initWasm, WasmModule } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
@@ -30,7 +30,7 @@ function trackAllocations(wasm: WasmModule, failAt = Infinity, throws = false) {
   };
   tracked.variable_new = () => allocate(() => wasm.variable_new());
   tracked.variable_buffer = (...args) => allocate(() => wasm.variable_buffer(...args), false);
-  tracked.variable_validate = (handle) => allocate(() => wasm.variable_validate(handle), false);
+  tracked.variable_validate = (...args) => allocate(() => wasm.variable_validate(...args), false);
   tracked.read_open = (...args) => allocate(() => wasm.read_open(...args));
   tracked.read_close = (ptr) => {
     expect(live.delete(ptr), `close of unowned read ${ptr}`).toBe(true);
@@ -82,29 +82,33 @@ describe("WASM memory", () => {
     }
   });
 
-  it("rejects invalid selections and cancellation before allocating or requesting input", async () => {
-    const backend = new FileBackendNode(fixture);
+  async function trackedReader(file = fixture) {
+    const backend = new FileBackendNode(file);
     const tracked = trackAllocations(wasm);
     const reader = new OmFileReader(backend, tracked.wasm);
-    try {
-      await reader.initialize();
-      const calls = tracked.calls();
-      const type = OmDataType.FloatArray;
-      const output = new Float32Array(25);
-      for (const end of [0, 0.5, NaN, Infinity, 2 ** 53]) {
-        const options = { type: OmDataType.FloatArray as const, ranges: [{ start: 0, end }, ranges[1]], output };
-        await expect(reader.read(options)).rejects.toThrow("Invalid range");
-        await expect(reader.readInto(options)).rejects.toThrow("Invalid range");
-        await expect(reader.readPrefetch(options)).rejects.toThrow("Invalid range");
-      }
-      await expect(reader.read({ type, ranges: [] })).rejects.toThrow("Mismatched dimensions");
-      await expect(reader.read({ type, ranges: [], signal: AbortSignal.abort() })).rejects.toThrow(/aborted/i);
-      await expect(reader.readInto({ type, ranges, output: output.subarray(1) })).rejects.toThrow("too small");
-      expect(tracked.calls()).toBe(calls);
-    } finally {
+    onTestFinished(async () => {
       reader.dispose();
       await backend.close();
-    }
+      expect(tracked.live.size).toBe(0);
+    });
+    await reader.initialize();
+    return { reader, backend, tracked };
+  }
+
+  const selection = { type: OmDataType.FloatArray, ranges, prefetch: false } as const;
+
+  it("rejects invalid requests before allocating or fetching data", async () => {
+    const { reader, backend, tracked } = await trackedReader();
+    const calls = tracked.calls();
+    const fetch = vi.spyOn(backend, "getBytes");
+    const invalid = { ...selection, ranges: [{ start: -1, end: 1 }, ranges[1]] };
+    const output = new Float32Array(25);
+    await expect(reader.read(invalid)).rejects.toThrow(RangeError);
+    await expect(reader.readInto({ ...invalid, output })).rejects.toThrow(RangeError);
+    await expect(reader.readPrefetch(invalid)).rejects.toThrow(RangeError);
+    await expect(reader.readInto({ ...selection, output: output.subarray(1) })).rejects.toThrow("too small");
+    expect(tracked.calls()).toBe(calls);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("shares bounds on a cold miss and traverses a warmed selection only once", async () => {
@@ -206,10 +210,6 @@ describe("WASM memory", () => {
     try {
       await reader.initialize();
       const heap = wasm.bytes;
-      const narrow = new Uint8Array(25) as unknown as Float32Array;
-      await expect(reader.readInto({ type: OmDataType.FloatArray, ranges, output: narrow })).rejects.toThrow(
-        "4 bytes per element"
-      );
       const storage = new Float32Array(heap.byteLength / 4 + 2).fill(-1);
       const output = storage.subarray(1, -1);
       await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });
@@ -296,45 +296,55 @@ describe("WASM memory", () => {
     expect(tracked.live.size).toBe(0);
   });
 
-  it("releases replaced metadata and intermediate path components", async () => {
-    const backend = new FileBackendNode(path.join(__dirname, "../../test-data/hierarchical.om"));
-    const tracked = trackAllocations(wasm);
-    const reader = new OmFileReader(backend, tracked.wasm);
-    try {
-      await reader.initialize();
-      await reader.initialize();
-      expect(tracked.live.size).toBe(1);
-      const scalar = await reader.findByPath("all_types/int8_scalar");
-      try {
-        expect(scalar?.readScalar(OmDataType.Int8)).toBe(-8);
-        expect(tracked.live.size).toBe(2);
-      } finally {
-        scalar?.dispose();
-      }
-      expect(await reader.findByPath("all_types/missing")).toBeNull();
-      expect(tracked.live.size).toBe(1);
-    } finally {
-      reader.dispose();
-      await backend.close();
-    }
-    expect(tracked.live.size).toBe(0);
+  it.each(["initialize", "dispose"] as const)("lets pending reads finish across %s", async (action) => {
+    const { reader, backend } = await trackedReader();
+    const gate = Promise.withResolvers<void>();
+    const original = backend.getBytes.bind(backend);
+    vi.spyOn(backend, "getBytes").mockImplementationOnce(async (offset, size) => {
+      await gate.promise;
+      return original(offset, size);
+    });
+    const pending = reader.read(selection);
+    const concurrent = reader.read(selection);
+    await reader[action]();
+    await expect(concurrent).resolves.toEqual(expected);
+    gate.resolve();
+    await expect(pending).resolves.toEqual(expected);
   });
 
-  it("keeps the previous variable when replacement metadata is invalid", async () => {
-    const backend = new FileBackendNode(fixture);
-    const tracked = trackAllocations(wasm);
-    const reader = new OmFileReader(backend, tracked.wasm);
-    try {
-      await reader.initialize();
-      backend.getBytes = (_offset, size) => Promise.resolve(new Uint8Array(size));
-      await expect(reader.initialize()).rejects.toThrow("Not a valid OM file");
-      expect(reader.getName()).toBe("data");
-      expect(tracked.live.size).toBe(1);
-    } finally {
-      reader.dispose();
-      await backend.close();
+  it("releases replaced metadata and intermediate path components", async () => {
+    const { reader, tracked } = await trackedReader(path.join(__dirname, "../../test-data/hierarchical.om"));
+    const baseline = tracked.live.size;
+    await reader.initialize();
+    expect(tracked.live.size).toBe(baseline);
+    const scalar = await reader.findByPath("all_types/int8_scalar");
+    expect(scalar).not.toBeNull();
+    scalar?.dispose();
+    expect(tracked.live.size).toBe(baseline);
+    expect(await reader.findByPath("all_types/missing")).toBeNull();
+    expect(tracked.live.size).toBe(baseline);
+  });
+
+  it("rejects short reads without leaking or modifying the destination", async () => {
+    const { reader, backend } = await trackedReader();
+    const output = new Float32Array(25).fill(-1);
+    const original = backend.getBytes.bind(backend);
+    const fetch = vi.spyOn(backend, "getBytes");
+    fetch.mockImplementationOnce(async (offset, size) => (await original(offset, size)).subarray(1));
+    await expect(reader.initialize()).rejects.toThrow("incomplete file range");
+
+    // Truncate each input range in turn, regardless of index and payload ordering.
+    fetch.mockClear();
+    await reader.read(selection);
+    const offsets = new Set(fetch.mock.calls.map(([offset]) => offset));
+    for (const target of offsets) {
+      fetch.mockImplementation(async (offset, size) => {
+        const bytes = await original(offset, size);
+        return offset === target ? bytes.subarray(1) : bytes;
+      });
+      await expect(reader.readInto({ ...selection, output })).rejects.toThrow("incomplete file range");
+      expect(output.every((value) => value === -1)).toBe(true);
     }
-    expect(tracked.live.size).toBe(0);
   });
 
   const operations = [

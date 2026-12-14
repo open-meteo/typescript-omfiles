@@ -6,7 +6,7 @@ export interface WasmModule {
   variable_new(): number;
   variable_buffer(variable: number, size: number): number;
   variable_trailer(variable: number): number;
-  variable_validate(variable: number): number;
+  variable_validate(variable: number, legacy: boolean): number;
   variable_range(variable: number, axis: number, start: number, end: number): void;
   variable_close(variable: number): void;
 
@@ -16,20 +16,20 @@ export interface WasmModule {
   read_buffer(handle: number): number;
   read_close(handle: number): void;
 
-  om_header_size(): number;
-  om_header_type(ptr: number): number;
-  om_trailer_size(): number;
-  om_variable_get_type(variable: number): number;
-  om_variable_get_compression(variable: number): number;
-  om_variable_get_scale_factor(variable: number): number;
-  om_variable_get_add_offset(variable: number): number;
-  om_variable_get_dimensions_count(variable: number): bigint;
-  om_variable_get_dimensions(variable: number): number;
-  om_variable_get_chunks(variable: number): number;
-  om_variable_get_name(variable: number, length: number): number;
-  om_variable_get_children_count(variable: number): number;
-  om_variable_get_children(variable: number, index: number, count: number, offsetPtr: number, sizePtr: number): number;
-  om_variable_get_scalar(variable: number, ptrPtr: number, sizePtr: number): number;
+  legacy_header_size(): number;
+  trailer_size(): number;
+  variable_type(variable: number): number;
+  variable_compression(variable: number): number;
+  variable_scale(variable: number): number;
+  variable_offset(variable: number): number;
+  variable_rank(variable: number): number;
+  variable_axis(variable: number, index: number, chunks: boolean): number;
+  variable_name(variable: number): number;
+  variable_name_length(variable: number): number;
+  variable_children(variable: number): number;
+  variable_child(variable: number, index: number): number;
+  variable_scalar(variable: number): number;
+  variable_scalar_length(variable: number): number;
 }
 
 export async function createWasm(): Promise<WasmModule> {

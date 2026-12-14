@@ -4,8 +4,11 @@
 
 use om_file_format_core::{
     array::{IoLimits, ReadPlan, ReadStep, ReadTraversal, Scratch},
-    format::{FileRange, VariableView},
+    format::{
+        header_type, FileRange, OwnedVariable, VariableView, LEGACY_HEADER_SIZE, TRAILER_SIZE,
+    },
     OmError_t::{self as Error, ERROR_INVALID_PARAMETER},
+    OmHeaderType_t::OM_HEADER_LEGACY,
 };
 use std::{
     alloc::{alloc, Layout},
@@ -34,8 +37,31 @@ fn handle<T>(value: T) -> *mut T {
 #[derive(Default)]
 pub struct Variable {
     bytes: Vec<u8>,
-    fields: [u64; 2],
+    record: Option<OwnedVariable>,
+    location: [u64; 2],
     ranges: Vec<Range<u64>>,
+}
+
+impl Variable {
+    // Only successfully validated handles reach the metadata and read APIs.
+    fn view(&self) -> VariableView<'_> {
+        self.record.as_ref().expect("uninitialized variable").view()
+    }
+
+    fn location(&mut self, range: FileRange) -> *const u64 {
+        self.location = [range.offset, range.size];
+        self.location.as_ptr()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn trailer_size() -> usize {
+    TRAILER_SIZE
+}
+
+#[no_mangle]
+pub extern "C" fn legacy_header_size() -> usize {
+    LEGACY_HEADER_SIZE
 }
 
 #[no_mangle]
@@ -63,22 +89,98 @@ pub extern "C" fn variable_trailer(variable: &mut Variable) -> *const u64 {
     let Ok(root) = FileRange::from_trailer(&variable.bytes) else {
         return ptr::null();
     };
-    variable.fields = [root.offset, root.size];
-    variable.fields.as_ptr()
+    variable.location(root)
 }
 
-// Return aligned scratch for synchronous metadata getters.
+// 1 on success, 0 on allocation failure, negative on invalid input.
 #[no_mangle]
-pub extern "C" fn variable_validate(variable: &mut Variable) -> isize {
-    let Ok(view) = VariableView::parse(&variable.bytes) else {
+pub extern "C" fn variable_validate(variable: &mut Variable, legacy: bool) -> i32 {
+    let bytes = mem::take(&mut variable.bytes);
+    if legacy && header_type(&bytes) != OM_HEADER_LEGACY {
+        return -2;
+    }
+    let Ok(record) = OwnedVariable::try_from(bytes) else {
         return -1;
     };
-    let rank = view.dimensions().len();
+    let rank = record.view().dimensions().len();
     if variable.ranges.try_reserve_exact(rank).is_err() {
         return 0;
     }
     variable.ranges.resize(rank, 0..0);
-    variable.fields.as_mut_ptr() as isize
+    variable.record = Some(record);
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn variable_type(variable: &Variable) -> u32 {
+    variable.view().data_type() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn variable_compression(variable: &Variable) -> u32 {
+    variable.view().compression() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn variable_scale(variable: &Variable) -> f32 {
+    variable.view().scale_factor()
+}
+
+#[no_mangle]
+pub extern "C" fn variable_offset(variable: &Variable) -> f32 {
+    variable.view().add_offset()
+}
+
+#[no_mangle]
+pub extern "C" fn variable_rank(variable: &Variable) -> usize {
+    variable.ranges.len()
+}
+
+#[no_mangle]
+pub extern "C" fn variable_axis(variable: &Variable, index: usize, chunks: bool) -> f64 {
+    let view = variable.view();
+    let axes = if chunks {
+        view.chunks()
+    } else {
+        view.dimensions()
+    };
+    axes.get(index).unwrap_or_default() as f64
+}
+
+#[no_mangle]
+pub extern "C" fn variable_children(variable: &Variable) -> usize {
+    variable.view().child_offsets().len()
+}
+
+#[no_mangle]
+pub extern "C" fn variable_child(variable: &mut Variable, index: usize) -> *const u64 {
+    match variable.view().child(index) {
+        Some(range) => variable.location(range),
+        None => ptr::null(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn variable_name(variable: &Variable) -> *const u8 {
+    variable.view().name().as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn variable_name_length(variable: &Variable) -> usize {
+    variable.view().name().len()
+}
+
+#[no_mangle]
+pub extern "C" fn variable_scalar(variable: &Variable) -> *const u8 {
+    variable
+        .view()
+        .scalar()
+        .map_or(ptr::null(), |value| value.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn variable_scalar_length(variable: &Variable) -> usize {
+    variable.view().scalar().map_or(0, |value| value.len())
 }
 
 // JS supplies validated safe integers. The core checks the resulting ranges
@@ -187,9 +289,12 @@ impl Read {
 /// failed handle allocation and negative values preserve the core error.
 #[no_mangle]
 pub extern "C" fn read_open(variable: &Variable, max: u64, merge: u64, prefetch: bool) -> isize {
-    match VariableView::parse(&variable.bytes)
-        .and_then(|view| Read::new(view, &variable.ranges, IoLimits { max, merge }, prefetch))
-    {
+    match Read::new(
+        variable.view(),
+        &variable.ranges,
+        IoLimits { max, merge },
+        prefetch,
+    ) {
         Ok(read) => handle(read) as isize,
         Err(error) => -(error as isize),
     }

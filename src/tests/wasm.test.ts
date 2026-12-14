@@ -9,8 +9,8 @@ describe("WASM runtime", () => {
     expect(first.bytes.buffer).not.toBe(other.bytes.buffer);
     expect(first).not.toHaveProperty("malloc");
     expect(first).not.toHaveProperty("free");
-    expect(first.om_header_size()).toBeGreaterThan(0);
-    expect(Object.keys(first).some((key) => key.startsWith("om_decoder"))).toBe(false);
+    expect(first.legacy_header_size()).toBeGreaterThan(0);
+    expect(Object.keys(first).some((key) => key.startsWith("om_"))).toBe(false);
   });
 
   it("rejects impossible buffers and preserves records across memory growth", async () => {

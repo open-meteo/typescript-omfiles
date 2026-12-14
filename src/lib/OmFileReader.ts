@@ -11,8 +11,10 @@ import {
 import { runLimited, throwIfAborted } from "./utils";
 import { WasmModule, initWasm, getWasmModule } from "./wasm";
 
-const HEADER_LEGACY = 1;
 const textDecoder = new TextDecoder();
+
+// The intrinsic getter works across realms and ignores custom Symbol.toStringTag values.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
 
 const arrayTypes = {
   [OmDataType.Int8Array]: Int8Array,
@@ -27,16 +29,19 @@ const arrayTypes = {
   [OmDataType.DoubleArray]: Float64Array,
 };
 
+interface ChildLocation extends OffsetSize {
+  pending?: Promise<Uint8Array>;
+}
+
 export class OmFileReader {
   private backend: OmFileReaderBackend;
   private wasm: WasmModule;
-  // Both addresses borrow storage from the same Rust variable handle.
-  private current?: { handle: number; record: number; fields: number };
+  private current?: { handle: number; type: number };
   private dimensions?: number[];
   private children?: {
-    byName: Map<string, OffsetSize>;
+    byName: Map<string, ChildLocation>;
     next: number;
-    pending?: Promise<Uint8Array>;
+    scanning?: ChildLocation;
   };
 
   constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
@@ -56,7 +61,7 @@ export class OmFileReader {
   }
 
   async initialize(): Promise<OmFileReader> {
-    const trailerSize = this.wasm.om_trailer_size();
+    const trailerSize = this.wasm.trailer_size();
     const fileSize = await this.backend.count();
     if (fileSize < trailerSize) throw new Error("File too small to contain trailer");
 
@@ -65,7 +70,7 @@ export class OmFileReader {
     try {
       this.copyRecord(handle, trailer);
       const ptr = this.wasm.variable_trailer(handle);
-      const root = ptr ? this.location(ptr) : { offset: 0, size: this.wasm.om_header_size() };
+      const root = ptr ? this.location(ptr) : { offset: 0, size: this.wasm.legacy_header_size() };
       const data = await this.getBytes(root.offset, root.size);
       return this.installVariable(handle, data, !ptr);
     } catch (error) {
@@ -85,12 +90,11 @@ export class OmFileReader {
     return handle;
   }
 
-  private copyRecord(handle: number, data: Uint8Array): number {
+  private copyRecord(handle: number, data: Uint8Array): void {
     if (data.length >= 2 ** 31) throw new RangeError("Variable metadata is too large");
     const ptr = this.wasm.variable_buffer(handle, data.length);
     if (!ptr) throw new Error("Failed to allocate variable buffer");
     this.wasm.bytes.set(data, ptr);
-    return ptr;
   }
 
   private loadVariable(data: Uint8Array): this {
@@ -104,15 +108,14 @@ export class OmFileReader {
   }
 
   private installVariable(handle: number, data: Uint8Array, legacy: boolean): this {
-    const ptr = this.copyRecord(handle, data);
-    if (legacy && (data.length < 3 || this.wasm.om_header_type(ptr) !== HEADER_LEGACY)) {
-      throw new Error("Not a valid OM file");
-    }
-    const fields = this.wasm.variable_validate(handle);
-    if (fields < 0) throw new Error("Invalid or truncated variable metadata");
-    if (!fields) throw new Error("Failed to allocate selection storage");
+    this.copyRecord(handle, data);
+    const status = this.wasm.variable_validate(handle, legacy);
+    if (status === -2) throw new Error("Not a valid OM file");
+    if (status < 0) throw new Error("Invalid or truncated variable metadata");
+    if (!status) throw new Error("Failed to allocate variable metadata");
+    const type = this.wasm.variable_type(handle);
     this.dispose();
-    this.current = { handle, record: ptr, fields };
+    this.current = { handle, type };
     return this;
   }
 
@@ -127,19 +130,19 @@ export class OmFileReader {
   }
 
   dataType(): number {
-    return this.wasm.om_variable_get_type(this.variable.record);
+    return this.variable.type;
   }
 
   compression(): number {
-    return this.wasm.om_variable_get_compression(this.variable.record);
+    return this.wasm.variable_compression(this.variable.handle);
   }
 
   scaleFactor(): number {
-    return this.wasm.om_variable_get_scale_factor(this.variable.record);
+    return this.wasm.variable_scale(this.variable.handle);
   }
 
   addOffset(): number {
-    return this.wasm.om_variable_get_add_offset(this.variable.record);
+    return this.wasm.variable_offset(this.variable.handle);
   }
 
   getDimensions(): number[] {
@@ -147,30 +150,28 @@ export class OmFileReader {
   }
 
   private variableDimensions(): readonly number[] {
-    this.dimensions ??= this.axes(this.wasm.om_variable_get_dimensions(this.variable.record));
+    this.dimensions ??= this.axes(false);
     return this.dimensions;
   }
 
   getChunkDimensions(): number[] {
-    return this.axes(this.wasm.om_variable_get_chunks(this.variable.record));
+    return this.axes(true);
   }
 
-  private axes(ptr: number): number[] {
-    // Record bytes need not be aligned, and WASM growth invalidates views.
-    const length = Number(this.wasm.om_variable_get_dimensions_count(this.variable.record));
-    const view = this.wasm.view;
-    return Array.from({ length }, (_, i) => Number(view.getBigUint64(ptr + i * 8, true)));
+  private axes(chunks: boolean): number[] {
+    const { handle } = this.variable;
+    const length = this.wasm.variable_rank(handle);
+    return Array.from({ length }, (_, i) => this.wasm.variable_axis(handle, i, chunks));
   }
 
   getName(): string | null {
-    const { record, fields } = this.variable;
-    const ptr = this.wasm.om_variable_get_name(record, fields);
-    const size = this.wasm.view.getUint16(fields, true);
-    return ptr && size ? this._getString(ptr, size) : null;
+    const { handle } = this.variable;
+    const length = this.wasm.variable_name_length(handle);
+    return length ? this._getString(this.wasm.variable_name(handle), length) : null;
   }
 
   numberOfChildren(): number {
-    return this.wasm.om_variable_get_children_count(this.variable.record);
+    return this.wasm.variable_children(this.variable.handle);
   }
 
   async getChild(index: number): Promise<OmFileReader | null> {
@@ -178,42 +179,45 @@ export class OmFileReader {
     return metadata ? this.initChildFromOffsetSize(metadata) : null;
   }
 
-  /**
-   * Searches direct children by name. Does not search recursively.
-   */
+  /** Look up a direct child. Concurrent callers share bytes, each owning its own reader. */
   async getChildByName(name: string): Promise<OmFileReader | null> {
     const count = this.numberOfChildren();
-    const children = (this.children ??= { next: 0, byName: new Map<string, OffsetSize>() });
-    // Share the scan, never a disposable reader. Only the caller that started
-    // the fetch indexes it. Other callers resume with the updated name map.
+    if (!count) return null;
+    const children = (this.children ??= { next: 0, byName: new Map<string, ChildLocation>() });
     let candidate: OmFileReader | undefined;
     try {
       while (children === this.children) {
-        const cached = children.byName.get(name);
-        if (cached) return this.initChildFromOffsetSize(cached);
-        if (children.next === count) return null;
-        if (children.pending) {
-          await children.pending;
-          continue;
+        let location = children.byName.get(name) ?? children.scanning;
+        const scan = !location;
+        if (!location) {
+          if (children.next === count) return null;
+          location = this._getChildMetadata(children.next) ?? undefined;
+          if (!location) throw new Error("Invalid child metadata");
+          children.scanning = location;
         }
-        const location = this._getChildMetadata(children.next);
-        if (!location) throw new Error("Invalid child metadata");
-        children.pending = this.getBytes(location.offset, location.size);
+
+        const pending = location.pending;
         try {
-          const data = await children.pending;
+          const bytes = await (location.pending ??= this.getBytes(location.offset, location.size));
           if (children !== this.children) break;
+
+          // The caller that started the scan indexes the child before waiters resume.
+          if (!scan && children.byName.get(name) !== location) continue;
           candidate ??= new OmFileReader(this.backend, this.wasm);
-          candidate.loadVariable(data);
-          const found = candidate.getName();
-          if (found && !children.byName.has(found)) children.byName.set(found, location);
-          children.next++;
-          if (found === name) {
+          candidate.loadVariable(bytes);
+          if (scan) {
+            const found = candidate.getName();
+            if (found && !children.byName.has(found)) children.byName.set(found, location);
+            children.next++;
+          }
+          if (children.byName.get(name) === location) {
             const match = candidate;
             candidate = undefined;
             return match;
           }
         } finally {
-          children.pending = undefined;
+          if (!pending) location.pending = undefined;
+          if (scan) children.scanning = undefined;
         }
       }
       throw new Error("Reader changed during child lookup");
@@ -228,8 +232,8 @@ export class OmFileReader {
   }
 
   private _getChildMetadata(index: number): OffsetSize | null {
-    const { record, fields } = this.variable;
-    return this.wasm.om_variable_get_children(record, index, 1, fields, fields + 8) ? this.location(fields) : null;
+    const ptr = this.wasm.variable_child(this.variable.handle, index);
+    return ptr ? this.location(ptr) : null;
   }
 
   /**
@@ -258,11 +262,10 @@ export class OmFileReader {
   }
 
   readScalar<T>(dataType: OmDataType): T | null {
-    const { record, fields: ptr } = this.variable;
-    if (this.wasm.om_variable_get_type(record) !== dataType.valueOf()) return null;
-    if (this.wasm.om_variable_get_scalar(record, ptr, ptr + 8) !== 0) return null;
+    const { handle, type } = this.variable;
+    if (type !== dataType.valueOf()) return null;
+    const value = this.wasm.variable_scalar(handle);
     const view = this.wasm.view;
-    const value = view.getUint32(ptr, true);
     if (!value) return null;
     switch (dataType) {
       case OmDataType.Int8:
@@ -286,7 +289,7 @@ export class OmFileReader {
       case OmDataType.Double:
         return view.getFloat64(value, true) as T;
       case OmDataType.String: {
-        const size = Number(view.getBigUint64(ptr + 8, true));
+        const size = this.wasm.variable_scalar_length(handle);
         return size ? (this._getString(value, size) as T) : null;
       }
       default:
@@ -331,14 +334,19 @@ export class OmFileReader {
     return output;
   }
 
-  /** Reads into the start of the supplied view, leaving unused elements unchanged. */
+  /**
+   * Reads the selected ranges into an existing typed array.
+   *
+   * `output` must match the requested `type` and have room for all selected values.
+   * Writing starts at index 0 of the supplied view and leaves any remaining
+   * elements unchanged.
+   */
   async readInto<T extends keyof OmDataTypeToTypedArray>(options: OmFileReadIntoOptions<T>): Promise<void> {
     const { type, output } = options;
     const count = this.validateSelection(options, type);
-    const width = arrayTypes[type].BYTES_PER_ELEMENT;
-    if (output.BYTES_PER_ELEMENT !== width) {
-      throw new Error(`Expected an output array with ${width} bytes per element`);
-    }
+    const expected = arrayTypes[type].name;
+    if (Reflect.get(typedArrayPrototype, Symbol.toStringTag, output) !== expected)
+      throw new TypeError(`Expected ${expected}`);
     if (output.length < count) {
       throw new Error(`Output array is too small: needs ${count} elements, has ${output.length}`);
     }
