@@ -7,7 +7,7 @@ import { defineConfig } from "eslint/config";
 
 export default defineConfig(
   {
-    ignores: ["target/**", "**/build/**", "**/dist/**", "**/rollup.config.js", "**/vitest.config.ts"],
+    ignores: ["target/**", "wasm/om-file-format-core/**", "**/build/**", "**/dist/**", "**/rollup.config.js", "**/vitest.config.ts"],
   },
   {
     files: ["**/*.js"],

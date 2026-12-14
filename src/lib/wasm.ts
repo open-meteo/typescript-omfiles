@@ -1,3 +1,5 @@
+import { loadBinary } from "./load";
+
 export interface WasmModule {
   readonly bytes: Uint8Array;
   readonly view: DataView;
@@ -30,27 +32,46 @@ export interface WasmModule {
   om_variable_get_scalar(variable: number, ptrPtr: number, sizePtr: number): number;
 }
 
-let wasmModule: WasmModule | null = null;
-let wasmModulePromise: Promise<WasmModule> | null = null;
+export async function createWasm(): Promise<WasmModule> {
+  const binary = await loadBinary(new URL("../../dist/om_file_format.wasm", import.meta.url));
+  const { instance } = await WebAssembly.instantiate(binary);
+  const { memory, ...functions } = instance.exports as WebAssembly.Exports & { memory: WebAssembly.Memory };
+  let bytes = new Uint8Array(memory.buffer);
+  let view = new DataView(memory.buffer);
+
+  // Growing linear memory detaches all previous views.
+  function refresh() {
+    if (bytes.byteLength === 0) {
+      bytes = new Uint8Array(memory.buffer);
+      view = new DataView(memory.buffer);
+    }
+  }
+
+  return {
+    ...functions,
+    get bytes() {
+      refresh();
+      return bytes;
+    },
+    get view() {
+      refresh();
+      return view;
+    },
+  } as WasmModule;
+}
+
+let wasmModule: WasmModule | undefined;
+let initialization: Promise<WasmModule> | undefined;
 
 export function initWasm(): Promise<WasmModule> {
-  if (wasmModulePromise) return wasmModulePromise;
-
-  // Share initialization immediately, including while the dynamic import is pending.
-  wasmModulePromise = (async () => {
-    try {
-      const { default: create } = await import("@openmeteo/file-format-wasm");
-      wasmModule = await create();
-      return wasmModule;
-    } catch (error) {
-      wasmModulePromise = null;
-      throw new Error("Failed to initialize WASM module", {
-        cause: error,
-      });
+  initialization ??= createWasm().then(
+    (module) => (wasmModule = module),
+    (cause: unknown) => {
+      initialization = undefined;
+      throw new Error("Failed to initialize WASM module", { cause });
     }
-  })();
-
-  return wasmModulePromise;
+  );
+  return initialization;
 }
 
 export function getWasmModule() {

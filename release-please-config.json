@@ -1,27 +1,9 @@
 {
-  "include-component-in-tag": false,
-  "release-type": "node",
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
-  "plugins": [
-    {
-      "updateAllPackages": true,
-      "type": "node-workspace",
-      "updatePeerDependencies": true,
-      "merge": true
-    },
-    {
-      "type": "linked-versions",
-      "group-name": "main",
-      "components": ["root", "file-format-wasm", "file-reader"]
-    }
-  ],
-  "packages": {
-    ".": { "component": "root" },
-    "packages/file-format-wasm": { "component": "file-format-wasm" },
-    "packages/file-reader": { "component": "file-reader" }
-  },
+  "release-type": "node",
+  "include-component-in-tag": false,
+  "include-v-in-tag": true,
   "bump-minor-pre-major": true,
   "bump-patch-for-minor-pre-major": true,
-  "bootstrap-sha": "HEAD",
-  "include-v-in-tag": true
+  "packages": { ".": {} }
 }

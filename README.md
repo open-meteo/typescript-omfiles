@@ -9,10 +9,7 @@
 
 This project provides JavaScript/TypeScript support for reading and processing OmFile format data efficiently. OmFile format is a scientific data format optimized for meteorological data from the [Open-Meteo](https://github.com/open-meteo/om-file-format/) project.
 
-The repository is structured into two separate packages:
-
-1. **file-format-wasm**: Internal WebAssembly bindings for the [Rust OM core](https://github.com/open-meteo/om-file-format-core-rs)
-2. **file-reader**: JavaScript/TypeScript API for working with OmFile data
+The npm package includes a single WebAssembly build of the [Rust OM core](https://github.com/open-meteo/om-file-format-core-rs). The reader loads it on first use. Browser bundlers must preserve the asset referenced by `new URL(..., import.meta.url)`.
 
 ## Features
 
@@ -55,7 +52,7 @@ console.log(data);
 ### Browser: Reading from a File Input
 
 ```typescript
-import { OmFileReader, FileBackend } from "@openmeteo/file-reader";
+import { OmFileReader, FileBackend, OmDataType } from "@openmeteo/file-reader";
 
 // Assume you have a <input type="file" id="fileInput" />
 const fileInput = document.getElementById("fileInput");
@@ -99,7 +96,7 @@ const reader = await OmFileReader.create(backend);
 
 Use Node.js 22 or newer and stable Rust. The build compiles the pinned Rust
 core directly to one SIMD128 WebAssembly module for Node.js and browsers.
-Users of the npm packages only need a runtime with WebAssembly SIMD support.
+Users of the npm package only need a runtime with WebAssembly SIMD support.
 
 ```bash
 git clone --recursive https://github.com/open-meteo/typescript-omfiles.git

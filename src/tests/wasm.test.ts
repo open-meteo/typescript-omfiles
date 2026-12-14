@@ -1,11 +1,11 @@
 import { describe, it, expect } from "vitest";
-import create from "@openmeteo/file-format-wasm";
+import { createWasm } from "../lib/wasm";
 import { initWasm } from "../index.node";
 
 describe("WASM runtime", () => {
   it("loads independent instances with only reader bindings", async () => {
     const first = await initWasm();
-    const other = await create();
+    const other = await createWasm();
     expect(first.bytes.buffer).not.toBe(other.bytes.buffer);
     expect(first).not.toHaveProperty("malloc");
     expect(first).not.toHaveProperty("free");
@@ -14,7 +14,7 @@ describe("WASM runtime", () => {
   });
 
   it("rejects impossible buffers and preserves records across memory growth", async () => {
-    const raw = await create();
+    const raw = await createWasm();
     const first = raw.variable_new();
     const second = raw.variable_new();
     try {
