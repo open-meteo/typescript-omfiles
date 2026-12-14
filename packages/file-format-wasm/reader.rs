@@ -3,20 +3,16 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use om_file_format_core::{
-    array::{Element, IoLimits, ReadBatch, ReadPlan, ReadStep, ReadTraversal, Scratch},
+    array::{IoLimits, ReadPlan, ReadStep, ReadTraversal, Scratch},
     format::VariableView,
-    OmDataType_t::*,
     OmError_t::{self as Error, ERROR_INVALID_PARAMETER},
 };
 use std::{
     alloc::{alloc, Layout},
-    mem::{self, MaybeUninit},
-    ptr, slice,
+    mem, ptr, slice,
 };
 
 type Result<T> = std::result::Result<T, Error>;
-
-type Decode = fn(ReadBatch<'_>, &[u8], &mut Vec<u64>, &mut Scratch) -> Result<()>;
 
 pub struct Read {
     cursor: ReadTraversal,
@@ -24,7 +20,7 @@ pub struct Read {
     input: Vec<u8>,
     output: Vec<u64>,
     output_bytes: usize,
-    decode: Option<Decode>,
+    prefetch: bool,
     started: bool,
     len: usize,
 }
@@ -42,24 +38,6 @@ impl Read {
             .map_err(|_| ERROR_INVALID_PARAMETER)?;
         ranges.extend(selection.iter().map(|&[start, end]| start..end));
         let plan = ReadPlan::contiguous(view, &ranges, limits)?;
-        let decode: Option<Decode> = if prefetch {
-            None
-        } else {
-            Some(match view.data_type() {
-                DATA_TYPE_INT8_ARRAY => decode_as::<i8>,
-                DATA_TYPE_UINT8_ARRAY => decode_as::<u8>,
-                DATA_TYPE_INT16_ARRAY => decode_as::<i16>,
-                DATA_TYPE_UINT16_ARRAY => decode_as::<u16>,
-                DATA_TYPE_INT32_ARRAY => decode_as::<i32>,
-                DATA_TYPE_UINT32_ARRAY => decode_as::<u32>,
-                DATA_TYPE_INT64_ARRAY => decode_as::<i64>,
-                DATA_TYPE_UINT64_ARRAY => decode_as::<u64>,
-                DATA_TYPE_FLOAT_ARRAY => decode_as::<f32>,
-                DATA_TYPE_DOUBLE_ARRAY => decode_as::<f64>,
-                _ => return Err(Error::ERROR_INVALID_DATA_TYPE),
-            })
-        };
-
         let mut output = Vec::new();
         let output_bytes = if prefetch { 0 } else { plan.output_bytes() };
         output
@@ -71,7 +49,7 @@ impl Read {
             cursor: plan.into_traversal(),
             input: Vec::new(),
             output,
-            decode,
+            prefetch,
             started: false,
             len: 0,
         })
@@ -81,8 +59,12 @@ impl Read {
         match self.cursor.current().ok_or(ERROR_INVALID_PARAMETER)? {
             ReadStep::Index(_) => self.cursor.supply_index(mem::take(&mut self.input)),
             ReadStep::Data(batch) => {
-                if let Some(decode) = self.decode {
-                    decode(batch, &self.input, &mut self.output, &mut self.scratch)?;
+                if !self.prefetch {
+                    batch.decode_untyped(
+                        &self.input,
+                        self.output.spare_capacity_mut(),
+                        &mut self.scratch,
+                    )?;
                 }
                 self.cursor.advance()
             }
@@ -101,7 +83,7 @@ impl Read {
                     return Ok(-1.0);
                 }
                 Some(ReadStep::Index(range)) => (range, true),
-                Some(ReadStep::Data(batch)) => (batch.bytes(), self.decode.is_some()),
+                Some(ReadStep::Data(batch)) => (batch.bytes(), !self.prefetch),
             };
             self.len =
                 usize::try_from(range.end - range.start).map_err(|_| ERROR_INVALID_PARAMETER)?;
@@ -117,18 +99,6 @@ impl Read {
             self.consume()?;
         }
     }
-}
-
-fn decode_as<T: Element>(
-    batch: ReadBatch<'_>,
-    input: &[u8],
-    output: &mut Vec<u64>,
-    scratch: &mut Scratch,
-) -> Result<()> {
-    // SAFETY: u64 storage is aligned for every sealed primitive element.
-    // The view covers only whole elements and does not assume initialization.
-    let (_, dst, _) = unsafe { output.spare_capacity_mut().align_to_mut::<MaybeUninit<T>>() };
-    batch.decode_uninit(input, dst, scratch)
 }
 
 /// # Safety
@@ -186,7 +156,7 @@ pub extern "C" fn read_length(read: &Read) -> usize {
 pub extern "C" fn read_buffer(read: &mut Read) -> *mut u8 {
     match read.cursor.current() {
         None => read.output.as_mut_ptr().cast(),
-        Some(ReadStep::Data(_)) if read.decode.is_none() => ptr::null_mut(),
+        Some(ReadStep::Data(_)) if read.prefetch => ptr::null_mut(),
         _ => read.input.as_mut_ptr(),
     }
 }
