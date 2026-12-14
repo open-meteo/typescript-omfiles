@@ -384,38 +384,6 @@ export class OmFileReader {
     }
   }
 
-  private newIndexRead(decoderPtr: number): number {
-    // Size of OmDecoder_indexRead_t
-    const sizeOfRange = 16; // 8 bytes for lowerBound + 8 bytes for upperBound
-    const sizeOfIndexRead = 8 + 8 + sizeOfRange * 3; // offset + count + 3 range structs
-
-    // Allocate the memory
-    const indexReadPtr = this.allocate(sizeOfIndexRead);
-    try {
-      this.wasm.om_decoder_init_index_read(decoderPtr, indexReadPtr);
-      return indexReadPtr;
-    } catch (error) {
-      this.wasm._free(indexReadPtr);
-      throw error;
-    }
-  }
-
-  private newDataRead(indexReadPtr: number): number {
-    // Size of OmDecoder_dataRead_t
-    const sizeOfRange = 16; // 8 bytes for lowerBound + 8 bytes for upperBound
-    const sizeOfDataRead = 8 + 8 + sizeOfRange * 3; // offset + count + 3 range structs
-
-    // Allocate the memory
-    const dataReadPtr = this.allocate(sizeOfDataRead);
-    try {
-      this.wasm.om_decoder_init_data_read(dataReadPtr, indexReadPtr);
-      return dataReadPtr;
-    } catch (error) {
-      this.wasm._free(dataReadPtr);
-      throw error;
-    }
-  }
-
   private allocateTypedArray<T extends keyof OmDataTypeToTypedArray>(
     dataType: T,
     size: number,
@@ -584,18 +552,15 @@ export class OmFileReader {
     const bytes = count * output.BYTES_PER_ELEMENT;
     const outputPtr = this.allocate(bytes);
     let chunkBufferPtr = 0;
-    let errorPtr = 0;
 
     try {
       const chunkBufferSize = Number(this.wasm.om_decoder_read_buffer_size(decoderPtr));
       chunkBufferPtr = this.allocate(chunkBufferSize);
       // The core requires initialized scratch for each decode operation.
       this.wasm.HEAPU8.fill(0, chunkBufferPtr, chunkBufferPtr + chunkBufferSize);
-      errorPtr = this.allocate(4);
-      this.wasm.setValue(errorPtr, this.wasm.ERROR_OK, "i32");
       await this._iterateDataBlocks(
         decoderPtr,
-        async (dataReadPtr) => {
+        async (dataReadPtr, errorPtr) => {
           const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
           const dataCount = this.wasm.getValue(dataReadPtr + 8, "i64") as bigint;
           const chunkIndexPtr = dataReadPtr + 32; // offset(8), count(8), indexRange(16)
@@ -628,7 +593,6 @@ export class OmFileReader {
       const target = new Uint8Array(output.buffer, output.byteOffset, bytes);
       target.set(this.wasm.HEAPU8.subarray(outputPtr, outputPtr + bytes));
     } finally {
-      this.wasm._free(errorPtr);
       this.wasm._free(chunkBufferPtr);
       this.wasm._free(outputPtr);
     }
@@ -695,15 +659,18 @@ export class OmFileReader {
 
   private async _iterateDataBlocks(
     decoderPtr: number,
-    callback: (dataReadPtr: number) => Promise<void>,
+    callback: (dataReadPtr: number, errorPtr: number) => Promise<void>,
     signal?: AbortSignal
   ): Promise<void> {
-    const errorPtr = this.allocate(4);
-    let indexReadPtr = 0;
+    // Both traversal records have two u64 fields and three pairs of u64 bounds.
+    const recordSize = 8 * 8;
+    const indexReadPtr = this.allocate(2 * recordSize + 4);
+    const dataReadPtr = indexReadPtr + recordSize;
+    const errorPtr = dataReadPtr + recordSize;
 
     try {
       this.wasm.setValue(errorPtr, this.wasm.ERROR_OK, "i32");
-      indexReadPtr = this.newIndexRead(decoderPtr);
+      this.wasm.om_decoder_init_index_read(decoderPtr, indexReadPtr);
       // Loop over index blocks
       while (this.wasm.om_decoder_next_index_read(decoderPtr, indexReadPtr)) {
         throwIfAborted(signal);
@@ -712,16 +679,13 @@ export class OmFileReader {
 
         // Get bytes for index-read
         const indexDataPtr = await this._readDataBlock(indexOffset, Number(indexCount), signal);
-        let dataReadPtr = 0;
 
         try {
-          dataReadPtr = this.newDataRead(indexReadPtr);
+          this.wasm.om_decoder_init_data_read(dataReadPtr, indexReadPtr);
           // Loop over data blocks described by this index block
-          while (
-            this.wasm.om_decoder_next_data_read(decoderPtr, dataReadPtr, indexDataPtr, indexCount, errorPtr)
-          ) {
+          while (this.wasm.om_decoder_next_data_read(decoderPtr, dataReadPtr, indexDataPtr, indexCount, errorPtr)) {
             throwIfAborted(signal);
-            await callback(dataReadPtr);
+            await callback(dataReadPtr, errorPtr);
           }
 
           // Check for errors after the data_read loop finishes for this index block
@@ -730,13 +694,11 @@ export class OmFileReader {
             throw new Error(`Data read iteration error: ${error}`);
           }
         } finally {
-          this.wasm._free(dataReadPtr);
           this.wasm._free(indexDataPtr);
         }
       }
     } finally {
       this.wasm._free(indexReadPtr);
-      this.wasm._free(errorPtr);
     }
   }
 

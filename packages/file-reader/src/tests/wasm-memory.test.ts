@@ -85,6 +85,28 @@ describe("WASM memory", () => {
     }
   });
 
+  it("keeps concurrent traversals independent on the same reader", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      const rows = (start: number, end: number) =>
+        reader.read({
+          type: OmDataType.FloatArray,
+          ranges: [{ start, end }, ranges[1]],
+          ioSizeMax: BigInt(1),
+          ioSizeMerge: BigInt(0),
+          prefetch: false,
+        });
+      expect(await Promise.all([rows(0, 2), rows(2, 5)])).toEqual([expected.slice(0, 10), expected.slice(10)]);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
   const operations = [
     {
       name: "decoding",
