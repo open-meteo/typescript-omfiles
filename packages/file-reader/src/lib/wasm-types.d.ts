@@ -1,18 +1,4 @@
-declare module "*om_file_format.js" {
-  // This default export function creates the module
-  function ModuleFactory(options?: {
-    locateFile?: (path: string) => string;
-    wasmBinary?: ArrayBuffer;
-    onRuntimeInitialized?: () => void;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    [key: string]: any;
-  }): Promise<EmscriptenModule>;
-
-  export default ModuleFactory;
-}
-
-// Define the Emscripten module interface
-interface EmscriptenModule {
+interface RawWasmModule {
   // Memory management
   _malloc(this: void, size: number): number;
   _free(this: void, ptr: number): void;
@@ -83,18 +69,13 @@ interface EmscriptenModule {
     error: number
   ): boolean;
 
-  // Runtime status
   calledRun: boolean;
-  onRuntimeInitialized: () => void;
 }
 
 declare module "@openmeteo/file-format-wasm" {
-  const factory: () => Promise<EmscriptenModule>;
-  export default factory;
-}
-
-// For raw WASM files
-declare module "*.wasm" {
-  const wasmUrl: string;
-  export default wasmUrl;
+  export default function factory(options?: {
+    locateFile?: (path: string, prefix: string) => string;
+    wasmBinary?: ArrayBuffer | Uint8Array;
+    onRuntimeInitialized?: () => void;
+  }): Promise<RawWasmModule>;
 }

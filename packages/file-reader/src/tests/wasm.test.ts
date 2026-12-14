@@ -65,3 +65,48 @@ describe("WASM", () => {
     expect(wasm.sizeof_decoder).toBeGreaterThan(0);
   });
 });
+
+describe("Raw WASM module", () => {
+  it("loads supplied bytes without fetching and keeps instances independent", async () => {
+    const { default: create } = await import("@openmeteo/file-format-wasm");
+    const { readFile } = await import("node:fs/promises");
+    const bytes = await readFile(new URL("../../../file-format-wasm/dist/om_file_format.wasm", import.meta.url));
+    let ready = false;
+    const first = await create({
+      wasmBinary: bytes,
+      onRuntimeInitialized: () => {
+        ready = true;
+      },
+      locateFile: () => {
+        throw new Error("Unexpected load");
+      },
+    });
+    expect(ready).toBe(true);
+    const other = await create({ wasmBinary: bytes });
+    expect(first.HEAPU8.buffer).not.toBe(other.HEAPU8.buffer);
+    expect(first._om_decoder_size()).toBeGreaterThan(0);
+  });
+
+  it("keeps aligned allocations and scalar views valid across growth", async () => {
+    const { default: create } = await import("@openmeteo/file-format-wasm");
+    const raw = await create();
+    raw._free(0);
+    expect(raw._malloc(0xffffffff)).toBe(0);
+    const ptr = raw._malloc(17);
+    expect(ptr).toBeGreaterThan(0);
+    expect(ptr % 8).toBe(0);
+    raw.setValue(ptr, -1234567890123456789n, "i64");
+    const old = raw.HEAPU8;
+    const large = raw._malloc(old.length);
+    try {
+      expect(large).toBeGreaterThan(0);
+      expect(raw.HEAPU8.buffer).not.toBe(old.buffer);
+      expect(raw.getValue(ptr, "i64")).toBe(-1234567890123456789n);
+      raw.setValue(ptr + 8, -0, "double");
+      expect(raw.getValue(ptr + 8, "double")).toBe(-0);
+    } finally {
+      raw._free(large);
+      raw._free(ptr);
+    }
+  });
+});

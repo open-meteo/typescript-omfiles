@@ -9,29 +9,13 @@
   },
   "type": "module",
   "exports": {
-    "import": {
-      "node": {
-        "default": "./dist/om_file_format.node.js"
-      },
-      "default": {
-        "default": "./dist/om_file_format.web.js"
-      }
-    },
-    "require": {
-      "node": {
-        "default": "./dist/om_file_format.node.js"
-      },
-      "default": {
-        "default": "./dist/om_file_format.web.js"
-      }
-    }
+    "node": "./dist/om_file_format.node.js",
+    "default": "./dist/om_file_format.web.js"
   },
   "files": [
     "dist/LICENSE.om-file-format-core",
-    "dist/om_file_format.node.js",
-    "dist/om_file_format.node.wasm",
-    "dist/om_file_format.web.js",
-    "dist/om_file_format.web.wasm"
+    "dist/*.js",
+    "dist/om_file_format.wasm"
   ],
   "scripts": {
     "build": "bash ../../scripts/build-wasm.sh",

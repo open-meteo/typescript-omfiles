@@ -98,14 +98,14 @@ const reader = await OmFileReader.create(backend);
 
 ## Development
 
-Use Node.js 22 or newer, stable Rust and Docker. The build compiles the pinned
-Rust core with SIMD128 and links the Node.js and browser modules with Emscripten.
+Use Node.js 22 or newer and stable Rust. The build compiles the pinned Rust
+core directly to one SIMD128 WebAssembly module for Node.js and browsers.
 Users of the npm packages only need a runtime with WebAssembly SIMD support.
 
 ```bash
 git clone --recursive https://github.com/open-meteo/typescript-omfiles.git
 cd typescript-omfiles
-rustup target add wasm32-unknown-emscripten
+rustup target add wasm32-unknown-unknown
 npm ci
 npm run build
 npm test

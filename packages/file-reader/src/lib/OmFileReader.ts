@@ -653,56 +653,39 @@ export class OmFileReader {
       throw new Error(`Mismatched dimensions: file has ${fileDims.length}, request has ${nDims}`);
     }
 
-    const outDims = ranges.map((range) => range.end - range.start);
-
-    // Allocate memory for dimension arrays
-    const readOffsetPtr = this.allocate(nDims * 8);
-    let readCountPtr = 0;
-    let intoCubeOffsetPtr = 0;
-    let intoCubeDimensionPtr = 0;
-
+    // The decoder borrows both arrays until the operation completes.
+    const offsets = this.allocate(nDims * 16);
+    const counts = offsets + nDims * 8;
+    let decoder = 0;
     try {
-      readCountPtr = this.allocate(nDims * 8);
-      intoCubeOffsetPtr = this.allocate(nDims * 8);
-      intoCubeDimensionPtr = this.allocate(nDims * 8);
-      for (let i = 0; i < nDims; i++) {
-        if (ranges[i].start < 0 || ranges[i].end > fileDims[i] || ranges[i].start >= ranges[i].end) {
+      for (const [i, { start, end }] of ranges.entries()) {
+        if (start < 0 || end > fileDims[i] || start >= end) {
           throw new Error(`Invalid range for dimension ${i}: ${JSON.stringify(ranges[i])}`);
         }
-        this.wasm.setValue(readOffsetPtr + i * 8, BigInt(ranges[i].start), "i64");
-        this.wasm.setValue(readCountPtr + i * 8, BigInt(outDims[i]), "i64");
-        this.wasm.setValue(intoCubeOffsetPtr + i * 8, BigInt(0), "i64");
-        this.wasm.setValue(intoCubeDimensionPtr + i * 8, BigInt(outDims[i]), "i64");
+        this.wasm.setValue(offsets + i * 8, BigInt(start), "i64");
+        this.wasm.setValue(counts + i * 8, BigInt(end - start), "i64");
       }
 
-      const decoderPtr = this.allocate(this.wasm.sizeof_decoder);
-      try {
-        const error = this.wasm.om_decoder_init(
-          decoderPtr,
-          this.variable,
-          BigInt(nDims),
-          readOffsetPtr,
-          readCountPtr,
-          intoCubeOffsetPtr,
-          intoCubeDimensionPtr,
-          ioSizeMerge,
-          ioSizeMax
-        );
-
-        if (error !== this.wasm.ERROR_OK) {
-          throw new Error(`Decoder initialization failed: error code ${error}`);
-        }
-
-        // Run the specific work (decode or prefetch)
-        await task(decoderPtr);
-      } finally {
-        this.wasm._free(decoderPtr);
+      decoder = this.allocate(this.wasm.sizeof_decoder);
+      // Null cube parameters select contiguous output matching the read shape.
+      const error = this.wasm.om_decoder_init(
+        decoder,
+        this.variable,
+        BigInt(nDims),
+        offsets,
+        counts,
+        0,
+        0,
+        ioSizeMerge,
+        ioSizeMax
+      );
+      if (error !== this.wasm.ERROR_OK) {
+        throw new Error(`Decoder initialization failed: error code ${error}`);
       }
+      await task(decoder);
     } finally {
-      this.wasm._free(readOffsetPtr);
-      this.wasm._free(readCountPtr);
-      this.wasm._free(intoCubeOffsetPtr);
-      this.wasm._free(intoCubeDimensionPtr);
+      this.wasm._free(decoder);
+      this.wasm._free(offsets);
     }
   }
 

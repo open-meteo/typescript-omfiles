@@ -1,22 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-package="$repo/packages/file-format-wasm"
-core=${OM_CORE_ROOT:-"$package/om-file-format-core"}
-if [[ ! -f "$core/Cargo.toml" || ! -f "$core/include/om_file_format.h" ]]; then
-  echo 'Run git submodule update --init or set OM_CORE_ROOT.' >&2
-  exit 1
-fi
-build="$repo/target/wasm-typescript"
-CARGO_TARGET_DIR="$build" RUSTFLAGS='-C target-feature=+simd128 -C panic=abort' \
-  cargo build --frozen --release --manifest-path "$core/Cargo.toml" \
-  --target wasm32-unknown-emscripten
-mkdir -p "$package/dist"
-cp "$core/LICENSE" "$package/dist/LICENSE.om-file-format-core"
-docker run --rm --network none \
-  --user "$(id -u):$(id -g)" \
-  -e EM_CACHE=/tmp/om-em-cache -e ASSERTIONS="${OM_WASM_ASSERTIONS:-0}" \
-  -v "$package:/package:ro" -v "$package/dist:/package/dist:rw" \
-  -v "$build/wasm32-unknown-emscripten/release:/rustlib:ro" \
-  -w /package "${OM_EMSDK_IMAGE:-emscripten/emsdk:4.0.12}" \
-  sh -c 'cp -r /emsdk/upstream/emscripten/cache /tmp/om-em-cache && make -B all'
+cd "$(dirname "$0")/../packages/file-format-wasm"
+core=${OM_CORE_ROOT:-om-file-format-core}
+target=wasm32-unknown-unknown
+
+# Pull only the reader symbols listed in exports.txt from the core archive.
+RUSTFLAGS='-Ctarget-feature=+simd128 -Ccodegen-units=1' cargo build --frozen --release \
+  --manifest-path "$core/Cargo.toml" --target-dir ../../target/wasm --target "$target"
+
+mkdir -p dist
+rustc --edition 2021 --target "$target" -O --crate-type cdylib -Cstrip=symbols -Clink-arg=--compress-relocations \
+  -Ctarget-feature=+simd128 -Clink-arg=--initial-memory=16777216 -Clink-arg=--max-memory=2147483648 \
+  -Clink-arg=@exports.txt -Clink-arg="../../target/wasm/$target/release/libom_file_format_core.a" \
+  allocator.rs -o dist/om_file_format.wasm
+cp src/*.js dist/
+cp "$core/LICENSE" dist/LICENSE.om-file-format-core

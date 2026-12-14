@@ -141,7 +141,7 @@ export function initWasm(): Promise<WasmModule> {
   return wasmModulePromise;
 }
 
-function createWrappedModule(rawModule: EmscriptenModule): WasmModule {
+function createWrappedModule(rawModule: RawWasmModule): WasmModule {
   return {
     // Memory management functions
     _malloc: rawModule._malloc,
