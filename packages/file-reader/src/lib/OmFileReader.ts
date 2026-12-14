@@ -494,7 +494,7 @@ export class OmFileReader {
   }
 
   /**
-   * Reads data into an existing TypedArray with specified dimension ranges.
+   * Reads into the start of the supplied view, leaving any unused elements unchanged.
    *
    * @param options Options for reading, including:
    *   - type: The data type to read.
@@ -534,7 +534,7 @@ export class OmFileReader {
         if (prefetch) {
           await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
         }
-        await this.decode(decoderPtr, output, signal);
+        await this.decode(decoderPtr, output, totalElements, signal);
       },
       signal
     );
@@ -580,8 +580,9 @@ export class OmFileReader {
     }
   }
 
-  private async decode(decoderPtr: number, outputArray: TypedArray, signal?: AbortSignal): Promise<void> {
-    const outputPtr = this.allocate(outputArray.byteLength);
+  private async decode(decoderPtr: number, output: TypedArray, count: number, signal?: AbortSignal): Promise<void> {
+    const bytes = count * output.BYTES_PER_ELEMENT;
+    const outputPtr = this.allocate(bytes);
     let chunkBufferPtr = 0;
     let errorPtr = 0;
 
@@ -623,7 +624,9 @@ export class OmFileReader {
         signal
       );
 
-      this.copyToTypedArray(outputPtr, outputArray);
+      // Copy raw bits after all batches succeed, including signed zero and NaN payloads.
+      const target = new Uint8Array(output.buffer, output.byteOffset, bytes);
+      target.set(this.wasm.HEAPU8.subarray(outputPtr, outputPtr + bytes));
     } finally {
       this.wasm._free(errorPtr);
       this.wasm._free(chunkBufferPtr);
@@ -769,46 +772,6 @@ export class OmFileReader {
     } catch (error) {
       this.wasm._free(ptr);
       throw error;
-    }
-  }
-
-  /**
-   * Helper method to copy data from WASM memory to a TypedArray with the correct type
-   */
-  private copyToTypedArray(sourcePtr: number, targetArray: TypedArray): void {
-    switch (targetArray.constructor) {
-      case Float32Array:
-        (targetArray as Float32Array).set(new Float32Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case Float64Array:
-        (targetArray as Float64Array).set(new Float64Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case Int8Array:
-        (targetArray as Int8Array).set(new Int8Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case Uint8Array:
-        (targetArray as Uint8Array).set(new Uint8Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case Int16Array:
-        (targetArray as Int16Array).set(new Int16Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case Uint16Array:
-        (targetArray as Uint16Array).set(new Uint16Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case Int32Array:
-        (targetArray as Int32Array).set(new Int32Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case Uint32Array:
-        (targetArray as Uint32Array).set(new Uint32Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case BigInt64Array:
-        (targetArray as BigInt64Array).set(new BigInt64Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      case BigUint64Array:
-        (targetArray as BigUint64Array).set(new BigUint64Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
-        break;
-      default:
-        throw new Error("Unsupported TypedArray type in copyToTypedArray");
     }
   }
 
