@@ -12,44 +12,19 @@ import {
 import { runLimited, throwIfAborted } from "./utils";
 import { WasmModule, initWasm, getWasmModule } from "./wasm";
 
-// The intrinsic getter works across realms and ignores custom Symbol.toStringTag values.
-const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
-
-const arrayTypes = {
-  [OmDataType.Int8Array]: Int8Array,
-  [OmDataType.Uint8Array]: Uint8Array,
-  [OmDataType.Int16Array]: Int16Array,
-  [OmDataType.Uint16Array]: Uint16Array,
-  [OmDataType.Int32Array]: Int32Array,
-  [OmDataType.Uint32Array]: Uint32Array,
-  [OmDataType.Int64Array]: BigInt64Array,
-  [OmDataType.Uint64Array]: BigUint64Array,
-  [OmDataType.FloatArray]: Float32Array,
-  [OmDataType.DoubleArray]: Float64Array,
-};
-
-interface ChildLocation extends OffsetSize {
-  pending?: Promise<Uint8Array>;
-}
-
 export class OmFileReader {
   private backend: OmFileReaderBackend;
   private wasm: WasmModule;
-  // C decoders borrow the metadata they started with, even across a reload.
-  private readers = { count: 0 };
   private variable: number | null;
   private variableDataPtr: number | null;
-  private children?: {
-    byName: Map<string, ChildLocation>;
-    next: number;
-    scanning?: ChildLocation;
-  };
+  private metadataCache: Map<string, OffsetSize | null>;
 
   constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
     this.backend = backend;
     this.wasm = wasm ?? getWasmModule();
     this.variable = null;
     this.variableDataPtr = null;
+    this.metadataCache = new Map();
   }
 
   /**
@@ -63,41 +38,66 @@ export class OmFileReader {
     return reader;
   }
 
-  /** Reload the root, preserving the current variable if initialization fails. */
   async initialize(): Promise<OmFileReader> {
-    const trailerSize = this.wasm.om_trailer_size();
-    const fileSize = await this.backend.count();
-    if (fileSize < trailerSize) throw new Error("File too small to contain trailer");
+    let variableData: Uint8Array | undefined;
 
-    const trailer = await this._readDataBlock(fileSize - trailerSize, trailerSize);
-    let offsetPtr = 0;
-    let sizePtr = 0;
-    let root: OffsetSize | undefined;
-    try {
-      offsetPtr = this.allocate(8);
-      sizePtr = this.allocate(8);
-      if (this.wasm.om_trailer_read(trailer, offsetPtr, sizePtr)) {
-        root = {
-          offset: Number(this.wasm.getValue(offsetPtr, "i64")),
-          size: Number(this.wasm.getValue(sizePtr, "i64")),
-        };
-      }
-    } finally {
-      this.wasm._free(trailer);
-      this.wasm._free(offsetPtr);
-      this.wasm._free(sizePtr);
+    // First, try to read the trailer
+    const trailerSize = this.wasm.om_trailer_size();
+
+    const fileSize = await this.backend.count();
+    if (fileSize < trailerSize) {
+      throw new Error("File too small to contain trailer");
     }
 
-    const variableDataPtr = root
-      ? await this._readDataBlock(root.offset, root.size)
-      : await this._readDataBlock(0, this.wasm.om_header_size());
-    try {
-      if (!root && this.wasm.om_header_type(variableDataPtr) !== this.wasm.OM_HEADER_LEGACY) {
-        throw new Error("Not a valid OM file");
+    if (fileSize >= trailerSize) {
+      const trailerOffset = fileSize - trailerSize;
+      const trailerPtr = await this._readDataBlock(trailerOffset, trailerSize);
+
+      let offsetPtr = 0;
+      let sizePtr = 0;
+
+      try {
+        offsetPtr = this.allocate(8); // 64-bit value
+        sizePtr = this.allocate(8);
+        const success = this.wasm.om_trailer_read(trailerPtr, offsetPtr, sizePtr);
+
+        if (success) {
+          const offset = Number(this.wasm.getValue(offsetPtr, "i64"));
+          const size = Number(this.wasm.getValue(sizePtr, "i64"));
+          variableData = await this.getBytes(offset, size);
+        }
+      } finally {
+        this.wasm._free(trailerPtr);
+        this.wasm._free(offsetPtr);
+        this.wasm._free(sizePtr);
       }
-      const variable = this.wasm.om_variable_init(variableDataPtr);
-      if (!variable) throw new Error("Failed to initialize variable");
-      if (this.variable !== null) this.dispose();
+    }
+
+    // Fallback to legacy header if trailer reading fails
+    if (!variableData) {
+      const headerSize = this.wasm.om_header_size();
+      const headerData = await this.getBytes(0, headerSize);
+      const headerPtr = this.allocate(headerData.length);
+      try {
+        this.wasm.HEAPU8.set(headerData, headerPtr);
+        const headerType = this.wasm.om_header_type(headerPtr);
+        if (headerType === this.wasm.OM_HEADER_LEGACY) {
+          variableData = headerData;
+        }
+      } finally {
+        this.wasm._free(headerPtr);
+      }
+    }
+
+    if (!variableData) {
+      throw new Error("Not a valid OM file");
+    }
+
+    // Initialize variable
+    const variableDataPtr = this.allocate(variableData.length);
+    try {
+      this.wasm.HEAPU8.set(variableData, variableDataPtr);
+      const variable = this.initVariable(variableDataPtr, variableData.length);
       this.variable = variable;
       this.variableDataPtr = variableDataPtr;
     } catch (error) {
@@ -106,6 +106,15 @@ export class OmFileReader {
     }
 
     return this;
+  }
+
+  private initVariable(ptr: number, size: number): number {
+    if (this.wasm.om_variable_validate(ptr, BigInt(size)) !== this.wasm.ERROR_OK) {
+      throw new Error("Invalid or truncated variable metadata");
+    }
+    const variable = this.wasm.om_variable_init(ptr);
+    if (!variable) throw new Error("Failed to initialize variable");
+    return variable;
   }
 
   // Helper method to convert C strings to JS strings
@@ -181,58 +190,51 @@ export class OmFileReader {
     return metadata ? this.initChildFromOffsetSize(metadata) : null;
   }
 
-  /** Look up a direct child. Concurrent callers share bytes, each owning its own reader. */
+  /**
+   * Searches direct children by name. Does not search recursively.
+   */
   async getChildByName(name: string): Promise<OmFileReader | null> {
-    const count = this.numberOfChildren();
-    if (!count) return null;
-    const children = (this.children ??= { next: 0, byName: new Map<string, ChildLocation>() });
-    while (children === this.children) {
-      let location = children.byName.get(name) ?? children.scanning;
-      const scan = !location;
-      if (!location) {
-        if (children.next === count) return null;
-        location = this._getChildMetadata(children.next) ?? undefined;
-        if (!location) throw new Error("Invalid child metadata");
-        children.scanning = location;
-      }
+    // Check cache first
+    const cachedMetadata = this.metadataCache.get(name);
+    if (cachedMetadata === null) {
+      return null;
+    }
+    if (cachedMetadata) {
+      return await this.initChildFromOffsetSize(cachedMetadata);
+    }
 
-      const pending = location.pending;
-      let candidate: OmFileReader | undefined;
-      try {
-        const bytes = await (location.pending ??= this.fetchBlock(location.offset, location.size));
-        if (children !== this.children) break;
-
-        // The caller that started the scan indexes the child before waiters resume.
-        if (scan) {
-          candidate = this.childFromBytes(bytes, location.size);
-          const found = candidate.getName();
-          if (found && !children.byName.has(found)) children.byName.set(found, location);
-          children.next++;
+    // Search through children and cache metadata
+    const numChildren = this.numberOfChildren();
+    for (let i = 0; i < numChildren; i++) {
+      const metadata = this._getChildMetadata(i);
+      if (metadata) {
+        const child = await this.initChildFromOffsetSize(metadata);
+        let keepChild = false;
+        try {
+          const childName = child.getName();
+          if (childName) {
+            this.metadataCache.set(childName, metadata);
+            if (childName === name) {
+              keepChild = true;
+              return child;
+            }
+          }
+        } finally {
+          if (!keepChild) child.dispose();
         }
-        if (children.byName.get(name) === location) {
-          const match = candidate ?? this.childFromBytes(bytes, location.size);
-          candidate = undefined;
-          return match;
-        }
-      } finally {
-        if (!pending) location.pending = undefined;
-        if (scan) children.scanning = undefined;
-        candidate?.dispose();
       }
     }
-    throw new Error("Reader changed during child lookup");
+    // also remember invalid names
+    this.metadataCache.set(name, null);
+    return null;
   }
 
-  async initChildFromOffsetSize({ offset, size }: OffsetSize): Promise<OmFileReader> {
-    return this.childFromBytes(await this.fetchBlock(offset, size), size);
-  }
+  async initChildFromOffsetSize(offsetSize: OffsetSize): Promise<OmFileReader> {
+    const childDataPtr = await this._readDataBlock(offsetSize.offset, offsetSize.size);
 
-  private childFromBytes(bytes: Uint8Array, size: number): OmFileReader {
-    const childDataPtr = this.copyBlock(bytes, size);
     try {
       const childReader = new OmFileReader(this.backend, this.wasm);
-      const variable = this.wasm.om_variable_init(childDataPtr);
-      if (!variable) throw new Error("Failed to initialize variable");
+      const variable = this.initVariable(childDataPtr, offsetSize.size);
       childReader.variable = variable;
       childReader.variableDataPtr = childDataPtr;
       return childReader;
@@ -281,12 +283,14 @@ export class OmFileReader {
     }
 
     const child = await this.getChildByName(parts[0]);
-    if (!child || parts.length === 1) return child;
-    try {
-      return await child.navigatePath(parts.slice(1));
-    } finally {
-      child.dispose();
+    if (child) {
+      if (parts.length === 1) {
+        return child;
+      } else {
+        return await child.navigatePath(parts.slice(1));
+      }
     }
+    return null;
   }
 
   // Method to read scalar values
@@ -410,16 +414,41 @@ export class OmFileReader {
     size: number,
     useSharedBuffer = false
   ): OmDataTypeToTypedArray[T] {
-    const bytes = size * arrayTypes[dataType].BYTES_PER_ELEMENT;
-    const ArrayType: new (buffer: ArrayBufferLike) => TypedArray = arrayTypes[dataType];
-    if (!useSharedBuffer) return new ArrayType(new ArrayBuffer(bytes)) as OmDataTypeToTypedArray[T];
-    if (
-      typeof SharedArrayBuffer === "undefined" ||
-      (typeof crossOriginIsolated !== "undefined" && !crossOriginIsolated)
-    ) {
+    if (useSharedBuffer && typeof SharedArrayBuffer === "undefined") {
       throw new Error("SharedArrayBuffer is not available in this environment");
     }
-    return new ArrayType(new SharedArrayBuffer(bytes)) as OmDataTypeToTypedArray[T];
+
+    // Type-safe mapping of data types to their constructors and byte sizes
+    const typeInfo = {
+      [this.wasm.DATA_TYPE_INT8_ARRAY]: { constructor: Int8Array<ArrayBufferLike>, bytes: 1 },
+      [this.wasm.DATA_TYPE_UINT8_ARRAY]: { constructor: Uint8Array<ArrayBufferLike>, bytes: 1 },
+      [this.wasm.DATA_TYPE_INT16_ARRAY]: { constructor: Int16Array<ArrayBufferLike>, bytes: 2 },
+      [this.wasm.DATA_TYPE_UINT16_ARRAY]: { constructor: Uint16Array<ArrayBufferLike>, bytes: 2 },
+      [this.wasm.DATA_TYPE_INT32_ARRAY]: { constructor: Int32Array<ArrayBufferLike>, bytes: 4 },
+      [this.wasm.DATA_TYPE_UINT32_ARRAY]: { constructor: Uint32Array<ArrayBufferLike>, bytes: 4 },
+      [this.wasm.DATA_TYPE_INT64_ARRAY]: { constructor: BigInt64Array<ArrayBufferLike>, bytes: 8 },
+      [this.wasm.DATA_TYPE_UINT64_ARRAY]: { constructor: BigUint64Array<ArrayBufferLike>, bytes: 8 },
+      [this.wasm.DATA_TYPE_FLOAT_ARRAY]: { constructor: Float32Array<ArrayBufferLike>, bytes: 4 },
+      [this.wasm.DATA_TYPE_DOUBLE_ARRAY]: { constructor: Float64Array<ArrayBufferLike>, bytes: 8 },
+    } as const;
+
+    const info = typeInfo[dataType];
+    const byteLength = size * info.bytes;
+
+    if (useSharedBuffer) {
+      // In browsers, crossOriginIsolated must be true; in Node, it's undefined (so skip check)
+      if (
+        typeof SharedArrayBuffer === "undefined" ||
+        (typeof crossOriginIsolated !== "undefined" && !crossOriginIsolated)
+      ) {
+        throw new Error("SharedArrayBuffer is not available in this environment");
+      }
+      const sharedBuffer = new SharedArrayBuffer(byteLength);
+      return new info.constructor(sharedBuffer) as OmDataTypeToTypedArray[T];
+    } else {
+      const normalBuffer = new ArrayBuffer(byteLength);
+      return new info.constructor(normalBuffer) as OmDataTypeToTypedArray[T];
+    }
   }
 
   /**
@@ -436,36 +465,42 @@ export class OmFileReader {
   async read<T extends keyof OmDataTypeToTypedArray>(
     options: OmFileReadOptions<T>
   ): Promise<OmDataTypeToTypedArray[T]> {
-    const count = this.validateSelection(options, options.type);
-    const output = this.allocateTypedArray(options.type, count, options.intoSAB);
-    await this.decodeSelection(options, output);
+    const {
+      type,
+      ranges,
+      prefetch = true,
+      prefetchConcurrency = 10,
+      intoSAB = false,
+      ioSizeMax = BigInt(65536),
+      ioSizeMerge = BigInt(2048),
+      signal,
+    } = options;
+
+    // Calculate output dimensions
+    const outDims = ranges.map((range) => Number(range.end - range.start));
+    const totalSize = outDims.reduce((a, b) => a * b, 1);
+
+    const output = this.allocateTypedArray(type, totalSize, intoSAB);
+
+    await this.readInto({ type, output, ranges, ioSizeMax, ioSizeMerge, prefetch, prefetchConcurrency, signal });
     return output;
   }
 
   /**
-   * Reads the selected ranges into an existing typed array.
+   * Reads data into an existing TypedArray with specified dimension ranges.
    *
-   * `output` must match the requested `type` and have room for all selected values.
-   * Writing starts at index 0 of the supplied view and leaves any remaining
-   * elements unchanged.
+   * @param options Options for reading, including:
+   *   - type: The data type to read.
+   *   - output: The TypedArray to read data into.
+   *   - ranges: Array of dimension ranges to read.
+   *   - prefetch: Whether to prefetch data (default: true).
+   *   - ioSizeMax: Maximum I/O size (default: 65536).
+   *   - ioSizeMerge: Merge threshold for I/O operations (default: 2048).
    */
   async readInto<T extends keyof OmDataTypeToTypedArray>(options: OmFileReadIntoOptions<T>): Promise<void> {
-    const { type, output } = options;
-    const count = this.validateSelection(options, type);
-    const expected = arrayTypes[type].name;
-    if (Reflect.get(typedArrayPrototype, Symbol.toStringTag, output) !== expected)
-      throw new TypeError(`Expected ${expected}`);
-    if (output.length < count) {
-      throw new Error(`Output array is too small: needs ${count} elements, has ${output.length}`);
-    }
-    await this.decodeSelection(options, output.subarray(0, count));
-  }
-
-  private async decodeSelection<T extends keyof OmDataTypeToTypedArray>(
-    options: OmFileReadOptions<T>,
-    output: TypedArray
-  ): Promise<void> {
     const {
+      type,
+      output,
       ranges,
       prefetch = true,
       prefetchConcurrency = 10,
@@ -474,12 +509,33 @@ export class OmFileReader {
       signal,
     } = options;
 
+    if (this.dataType() !== type) {
+      throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
+    }
+
+    const nDims = ranges.length;
+    const fileDims = this.getDimensions();
+
+    // Validate dimension counts
+    if (fileDims.length !== nDims) {
+      throw new Error(`Mismatched dimensions: file has ${fileDims.length}, request has ${nDims}`);
+    }
+
+    // Verify output size before starting
+    const totalElements = ranges.reduce((acc, r) => acc * Number(r.end - r.start), 1);
+    if (output.length < totalElements) {
+      throw new Error(`Output array is too small: needs ${totalElements} elements, has ${output.length}`);
+    }
+
     await this._runWithDecoder(
       ranges,
       ioSizeMax,
       ioSizeMerge,
       async (decoderPtr) => {
-        await this.decode(decoderPtr, output, signal, prefetch ? prefetchConcurrency : undefined);
+        if (prefetch) {
+          await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
+        }
+        await this.decode(decoderPtr, output, signal);
       },
       signal
     );
@@ -492,8 +548,6 @@ export class OmFileReader {
   async readPrefetch(options: OmFilePrefetchReadOptions): Promise<void> {
     const { ranges, prefetchConcurrency = 20, ioSizeMax = BigInt(65536), ioSizeMerge = BigInt(2048), signal } = options;
 
-    this.validateSelection(options);
-    if (!this.backend.collectPrefetchTasks) return;
     await this._runWithDecoder(
       ranges,
       ioSizeMax,
@@ -505,38 +559,10 @@ export class OmFileReader {
     );
   }
 
-  private validateSelection(
-    { ranges, signal }: OmFilePrefetchReadOptions,
-    type?: keyof OmDataTypeToTypedArray
-  ): number {
-    throwIfAborted(signal);
-    if (type !== undefined && this.dataType() !== type.valueOf()) {
-      throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
-    }
-    const dims = this.getDimensions();
-    if (!ranges.length || ranges.length !== dims.length) {
-      throw new Error(`Mismatched dimensions: file has ${dims.length}, request has ${ranges.length}`);
-    }
-    let count = 1;
-    for (let i = 0; i < ranges.length; i++) {
-      const { start, end } = ranges[i];
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > dims[i]) {
-        throw new RangeError(`Invalid range for dimension ${i}`);
-      }
-      count *= end - start;
-    }
-    // Emscripten's default memory limit is 2 GiB. Prefetch has no output.
-    if (!Number.isSafeInteger(count) || (type !== undefined && count * arrayTypes[type].BYTES_PER_ELEMENT >= 2 ** 31)) {
-      throw new RangeError("Selection is too large");
-    }
-    return count;
-  }
-
   private async decodePrefetch(decoderPtr: number, concurrency = 10, signal?: AbortSignal): Promise<void> {
     if (!this.backend.collectPrefetchTasks) return;
 
     const allTasks: (() => Promise<void>)[] = [];
-    const seen = new Set<number>();
 
     await this._iterateDataBlocks(
       decoderPtr,
@@ -544,9 +570,8 @@ export class OmFileReader {
         const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
         const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
 
-        if (dataCount === 0) return;
-        const tasks = await this.backend.collectPrefetchTasks!(dataOffset, dataCount, signal, seen);
-        for (const task of tasks) allTasks.push(task);
+        const tasks = await this.backend.collectPrefetchTasks!(dataOffset, dataCount, signal);
+        allTasks.push(...tasks);
       },
       signal
     );
@@ -556,12 +581,7 @@ export class OmFileReader {
     }
   }
 
-  private async decode(
-    decoderPtr: number,
-    outputArray: TypedArray,
-    signal?: AbortSignal,
-    prefetchConcurrency?: number
-  ): Promise<void> {
+  private async decode(decoderPtr: number, outputArray: TypedArray, signal?: AbortSignal): Promise<void> {
     const outputPtr = this.allocate(outputArray.byteLength);
     let chunkBufferPtr = 0;
     let errorPtr = 0;
@@ -569,6 +589,8 @@ export class OmFileReader {
     try {
       const chunkBufferSize = Number(this.wasm.om_decoder_read_buffer_size(decoderPtr));
       chunkBufferPtr = this.allocate(chunkBufferSize);
+      // The core requires initialized scratch for each decode operation.
+      this.wasm.HEAPU8.fill(0, chunkBufferPtr, chunkBufferPtr + chunkBufferSize);
       errorPtr = this.allocate(4);
       this.wasm.setValue(errorPtr, this.wasm.ERROR_OK, "i32");
       await this._iterateDataBlocks(
@@ -578,21 +600,8 @@ export class OmFileReader {
           const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
           const chunkIndexPtr = dataReadPtr + 32; // offset(8), count(8), indexRange(16)
 
-          // Index reads already go through the cache. Start a separate prefetch
-          // traversal only when the first missing payload needs parallel I/O.
-          if (
-            dataCount > 0 &&
-            prefetchConcurrency !== undefined &&
-            this.backend.collectPrefetchTasks &&
-            !this.backend.isCached?.(dataOffset, dataCount)
-          ) {
-            await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
-            prefetchConcurrency = undefined;
-            throwIfAborted(signal);
-          }
-
-          // Empty chunks decode to NaNs without a backend request.
-          const dataBlockPtr = dataCount === 0 ? 0 : await this._readDataBlock(dataOffset, dataCount, signal);
+          // Get the compressed data from the backend
+          const dataBlockPtr = await this._readDataBlock(dataOffset, dataCount, signal);
 
           try {
             const success = this.wasm.om_decoder_decode_chunks(
@@ -615,9 +624,7 @@ export class OmFileReader {
         signal
       );
 
-      throwIfAborted(signal);
-      const target = new Uint8Array(outputArray.buffer, outputArray.byteOffset, outputArray.byteLength);
-      target.set(this.wasm.HEAPU8.subarray(outputPtr, outputPtr + target.byteLength));
+      this.copyToTypedArray(outputPtr, outputArray);
     } finally {
       this.wasm._free(errorPtr);
       this.wasm._free(chunkBufferPtr);
@@ -637,10 +644,17 @@ export class OmFileReader {
     signal?: AbortSignal
   ): Promise<void> {
     throwIfAborted(signal);
-    const { variableDataPtr, readers } = this;
-    if (this.variable === null || variableDataPtr === null) throw new Error("Reader not initialized");
+    if (this.variable === null) throw new Error("Reader not initialized");
 
     const nDims = ranges.length;
+    const fileDims = this.getDimensions();
+
+    if (fileDims.length !== nDims) {
+      throw new Error(`Mismatched dimensions: file has ${fileDims.length}, request has ${nDims}`);
+    }
+
+    const outDims = ranges.map((range) => range.end - range.start);
+
     // Allocate memory for dimension arrays
     const readOffsetPtr = this.allocate(nDims * 8);
     let readCountPtr = 0;
@@ -652,14 +666,16 @@ export class OmFileReader {
       intoCubeOffsetPtr = this.allocate(nDims * 8);
       intoCubeDimensionPtr = this.allocate(nDims * 8);
       for (let i = 0; i < nDims; i++) {
+        if (ranges[i].start < 0 || ranges[i].end > fileDims[i] || ranges[i].start >= ranges[i].end) {
+          throw new Error(`Invalid range for dimension ${i}: ${JSON.stringify(ranges[i])}`);
+        }
         this.wasm.setValue(readOffsetPtr + i * 8, BigInt(ranges[i].start), "i64");
-        this.wasm.setValue(readCountPtr + i * 8, BigInt(ranges[i].end - ranges[i].start), "i64");
+        this.wasm.setValue(readCountPtr + i * 8, BigInt(outDims[i]), "i64");
         this.wasm.setValue(intoCubeOffsetPtr + i * 8, BigInt(0), "i64");
-        this.wasm.setValue(intoCubeDimensionPtr + i * 8, BigInt(ranges[i].end - ranges[i].start), "i64");
+        this.wasm.setValue(intoCubeDimensionPtr + i * 8, BigInt(outDims[i]), "i64");
       }
 
       const decoderPtr = this.allocate(this.wasm.sizeof_decoder);
-      readers.count++;
       try {
         const error = this.wasm.om_decoder_init(
           decoderPtr,
@@ -681,8 +697,6 @@ export class OmFileReader {
         await task(decoderPtr);
       } finally {
         this.wasm._free(decoderPtr);
-        readers.count--;
-        if (readers.count === 0 && readers !== this.readers) this.wasm._free(variableDataPtr);
       }
     } finally {
       this.wasm._free(readOffsetPtr);
@@ -749,7 +763,7 @@ export class OmFileReader {
     return ptr;
   }
 
-  private fetchBlock(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
+  private async getBytes(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -759,17 +773,13 @@ export class OmFileReader {
     ) {
       throw new RangeError("Invalid file range");
     }
-    return this.backend.getBytes(offset, size, signal);
+    const data = await this.backend.getBytes(offset, size, signal);
+    if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
+    return data;
   }
 
   private async _readDataBlock(offset: number, size: number, signal?: AbortSignal): Promise<number> {
-    const data = await this.fetchBlock(offset, size, signal);
-    throwIfAborted(signal);
-    return this.copyBlock(data, size);
-  }
-
-  private copyBlock(data: Uint8Array, size: number): number {
-    if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
+    const data = await this.getBytes(offset, size, signal);
     const ptr = this.allocate(data.length);
     try {
       this.wasm.HEAPU8.set(data, ptr);
@@ -780,12 +790,50 @@ export class OmFileReader {
     }
   }
 
+  /**
+   * Helper method to copy data from WASM memory to a TypedArray with the correct type
+   */
+  private copyToTypedArray(sourcePtr: number, targetArray: TypedArray): void {
+    switch (targetArray.constructor) {
+      case Float32Array:
+        (targetArray as Float32Array).set(new Float32Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case Float64Array:
+        (targetArray as Float64Array).set(new Float64Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case Int8Array:
+        (targetArray as Int8Array).set(new Int8Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case Uint8Array:
+        (targetArray as Uint8Array).set(new Uint8Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case Int16Array:
+        (targetArray as Int16Array).set(new Int16Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case Uint16Array:
+        (targetArray as Uint16Array).set(new Uint16Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case Int32Array:
+        (targetArray as Int32Array).set(new Int32Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case Uint32Array:
+        (targetArray as Uint32Array).set(new Uint32Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case BigInt64Array:
+        (targetArray as BigInt64Array).set(new BigInt64Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      case BigUint64Array:
+        (targetArray as BigUint64Array).set(new BigUint64Array(this.wasm.HEAPU8.buffer, sourcePtr, targetArray.length));
+        break;
+      default:
+        throw new Error("Unsupported TypedArray type in copyToTypedArray");
+    }
+  }
+
   // Clean up resources when done
   dispose(): void {
-    this.children = undefined;
     if (this.variableDataPtr !== null) {
-      if (this.readers.count === 0) this.wasm._free(this.variableDataPtr);
-      else this.readers = { count: 0 };
+      this.wasm._free(this.variableDataPtr);
       this.variableDataPtr = null;
     }
     this.variable = null;

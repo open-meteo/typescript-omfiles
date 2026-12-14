@@ -12,7 +12,7 @@ This project provides JavaScript/TypeScript support for reading and processing O
 
 The repository is structured into two separate packages:
 
-1. **file-format-wasm**: WebAssembly bindings for the OmFileFormat C library
+1. **file-format-wasm**: WebAssembly bindings for the [Rust OM core](https://github.com/open-meteo/om-file-format-core-rs)
 2. **file-reader**: JavaScript/TypeScript API for working with OmFile data
 
 ## Features
@@ -98,33 +98,29 @@ const reader = await OmFileReader.create(backend);
 
 ## Development
 
-### Prerequisites
-
-- Node.js 16+
-- Docker (for building the WebAssembly component)
-
-### Building from Source
+Use Node.js 22 or newer, stable Rust and Docker. The build compiles the pinned
+Rust core with SIMD128 and links the Node.js and browser modules with Emscripten.
+Users of the npm packages only need a runtime with WebAssembly SIMD support.
 
 ```bash
-# Clone the repository with submodules
 git clone --recursive https://github.com/open-meteo/typescript-omfiles.git
-
-# Install dependencies
-npm install
-# This will use docker emscripten/emsdk container
-# to compile the C code to WASM
+cd typescript-omfiles
+rustup target add wasm32-unknown-emscripten
+npm ci
 npm run build
-# Run the tests
-npm run test
+npm test
 ```
+
+For an existing checkout, run `git submodule update --init` after pulling.
+To test a local core, set `OM_CORE_ROOT` to its absolute path.
+
+### Compatibility
+
+The reader follows the corrected upstream 64-bit encoding. Older files with
+a different packed lane order or FPX64 row filter can silently decode to
+incorrect values. The file version does not distinguish these cases. Verify
+affected files against known values and re-encode from a trusted source.
 
 ## Contributing
 
 Contributions are welcome! Please feel free to open an Issue or to submit a Pull Request.
-
-### Update C libraries
-
-```
-cd packages/file-format-wasm/om-file-format
-git pull
-```

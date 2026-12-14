@@ -12,6 +12,7 @@ export interface WasmModule {
   om_header_type(ptr: number): number;
   om_trailer_size(): number;
   om_trailer_read(trailerPtr: number, offsetPtr: number, sizePtr: number): boolean;
+  om_variable_validate(dataPtr: number, size: bigint): number;
   om_variable_init(dataPtr: number): number;
   om_variable_get_type(variable: number): number;
   om_variable_get_compression(variable: number): number;
@@ -113,9 +114,6 @@ const ERROR_CODES = {
   ERROR_OK: 0,
 };
 
-// Size of the decoder structure
-const SIZEOF_DECODER = 104;
-
 let wasmModuleWrapped: WasmModule | null = null;
 let wasmModulePromise: Promise<WasmModule> | null = null;
 
@@ -159,6 +157,7 @@ function createWrappedModule(rawModule: EmscriptenModule): WasmModule {
     om_header_type: rawModule._om_header_type,
     om_trailer_size: rawModule._om_trailer_size,
     om_trailer_read: rawModule._om_trailer_read,
+    om_variable_validate: rawModule._om_variable_validate,
     om_variable_init: rawModule._om_variable_init,
     om_variable_get_type: rawModule._om_variable_get_type,
     om_variable_get_compression: rawModule._om_variable_get_compression,
@@ -185,7 +184,7 @@ function createWrappedModule(rawModule: EmscriptenModule): WasmModule {
     ...DATA_TYPES,
 
     // Additional info
-    sizeof_decoder: SIZEOF_DECODER,
+    sizeof_decoder: rawModule._om_decoder_size(),
   };
 }
 

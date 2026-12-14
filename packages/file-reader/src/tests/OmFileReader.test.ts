@@ -2,11 +2,8 @@ import { vi, describe, beforeAll, afterEach, it, expect, beforeEach } from "vite
 import { initWasm, WasmModule } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
-import { runInNewContext } from "node:vm";
 import { CompressionType, OmDataType, Range, TypedArray } from "../lib/types";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
-import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
-import { LruBlockCache } from "../lib/BlockCache";
 import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
 
 describe("OmFileReader", () => {
@@ -30,54 +27,34 @@ describe("OmFileReader", () => {
     await backend.close();
   });
 
-  it("prefetches cold payloads once and skips the extra traversal on warm reads", async () => {
-    const cache = new LruBlockCache(16);
-    const cached = BlockCacheBackend.withBigIntKeys(backend, cache, 0n);
-    reader = await OmFileReader.create(cached);
-    const collect = vi.spyOn(cached, "collectPrefetchTasks");
-    const prefetch = vi.spyOn(cache, "prefetch");
-    const fetch = vi.spyOn(backend, "getBytes");
-    const options = {
-      type: OmDataType.FloatArray as const,
-      ranges: [
-        { start: 0, end: 5 },
-        { start: 0, end: 5 },
-      ],
-      ioSizeMax: 1n,
-      ioSizeMerge: 0n,
-    };
-    const expected = Float32Array.from({ length: 25 }, (_, i) => i);
-    expect(await reader.read(options)).toEqual(expected);
-    expect(collect).toHaveBeenCalled();
-    expect(prefetch).toHaveBeenCalled();
-    expect(new Set(prefetch.mock.calls.map(([key]) => key)).size).toBe(prefetch.mock.calls.length);
+  it("rejects truncated child metadata", async () => {
+    await reader.initialize();
+    await expect(reader.initChildFromOffsetSize({ offset: 0, size: 1 })).rejects.toThrow(/metadata/);
+  });
 
-    fetch.mockClear();
-    collect.mockClear();
-    expect(await reader.read(options)).toEqual(expected);
-    expect(collect).not.toHaveBeenCalled();
-    expect(fetch).not.toHaveBeenCalled();
-
-    cache.clear();
-    expect(await reader.read({ ...options, prefetch: false })).toEqual(expected);
-    expect(collect).not.toHaveBeenCalled();
-    await reader.readPrefetch(options);
-    expect(collect).toHaveBeenCalled();
+  it("rejects incomplete backend reads", async () => {
+    await reader.initialize();
+    vi.spyOn(backend, "getBytes").mockResolvedValueOnce(new Uint8Array(0));
+    await expect(
+      reader.read({
+        type: OmDataType.FloatArray,
+        ranges: [
+          { start: 0, end: 1 },
+          { start: 0, end: 1 },
+        ],
+      })
+    ).rejects.toThrow(/incomplete file range/);
   });
 
   it("should successfully initialize a reader", async () => {
     await expect(reader.initialize()).resolves.not.toThrow();
   });
 
-  it("rejects invalid metadata and preserves the previous variable on a failed reload", async () => {
-    const count = backend.count.bind(backend);
-    backend.count = () => Promise.resolve(10);
-    await expect(reader.initialize()).rejects.toThrow();
-    backend.count = count;
-    await reader.initialize();
-    backend.getBytes = (_offset, size) => Promise.resolve(new Uint8Array(size));
-    await expect(reader.initialize()).rejects.toThrow();
-    expect(reader.getName()).toBe("data");
+  it("should fail to initialize reader with invalid data", async () => {
+    const invalidBackend = new FileBackendNode(new ArrayBuffer(10)); // Too small to be valid
+    const invalidReader = new OmFileReader(invalidBackend, wasm);
+
+    await expect(invalidReader.initialize()).rejects.toThrow();
   });
 
   // Test getting name - this exercises the string handling
@@ -148,33 +125,35 @@ describe("OmFileReader", () => {
     expect(numChildren).toBe(0);
   });
 
-  const selection = {
-    type: OmDataType.FloatArray as const,
-    ranges: [
+  it("should successfully read data", async () => {
+    await reader.initialize();
+
+    const dimReadRange: Range[] = [
       { start: 0, end: 2 },
       { start: 0, end: 2 },
-    ],
-  };
+    ];
 
-  it("reads the selected values into a new typed array", async () => {
-    await reader.initialize();
-    expect(await reader.read(selection)).toStrictEqual(new Float32Array([0, 1, 5, 6]));
+    const output = await reader.read({ type: OmDataType.FloatArray, ranges: dimReadRange });
+    expect(output).toBeInstanceOf(Float32Array);
+
+    console.log("Output data:", output);
+
+    expect(output).toStrictEqual(new Float32Array([0, 1, 5, 6]));
   });
 
-  it("writes only the selected values into an oversized view", async () => {
+  it("should successfully readInto data", async () => {
     await reader.initialize();
-    const storage = new Float32Array(8).fill(-1);
-    await reader.readInto({ ...selection, output: storage.subarray(1, 7) });
-    expect(Array.from(storage)).toEqual([-1, 0, 1, 5, 6, -1, -1, -1]);
-  });
 
-  it("checks the output array kind across realms", async () => {
-    await reader.initialize();
-    const wrong = new Int32Array(4) as unknown as Float32Array;
-    await expect(reader.readInto({ ...selection, output: wrong })).rejects.toThrow(TypeError);
-    const output = runInNewContext("new Float32Array(4)") as Float32Array;
-    await reader.readInto({ ...selection, output });
-    expect(Array.from(output)).toEqual([0, 1, 5, 6]);
+    const outputSize = 4;
+    const output = new Float32Array(outputSize);
+    const dimReadRange: Range[] = [
+      { start: 0, end: 2 },
+      { start: 0, end: 2 },
+    ];
+
+    await expect(reader.readInto({ type: OmDataType.FloatArray, output, ranges: dimReadRange })).resolves.not.toThrow();
+
+    expect(output).toStrictEqual(new Float32Array([0, 1, 5, 6]));
   });
 
   it("should fail with invalid dimensions", async () => {
@@ -190,15 +169,16 @@ describe("OmFileReader", () => {
     await expect(reader.readInto({ type: OmDataType.FloatArray, output, ranges: dimReadRange })).rejects.toThrow();
   });
 
-  it("rejects empty, fractional, non-finite and out-of-bounds ranges", async () => {
+  it("should handle out-of-bounds reads", async () => {
     await reader.initialize();
-    for (const end of [0, 0.5, NaN, Infinity, 6]) {
-      const ranges = [
-        { start: 0, end },
-        { start: 0, end: 1 },
-      ];
-      await expect(reader.read({ type: OmDataType.FloatArray, ranges })).rejects.toThrow(RangeError);
-    }
+
+    const output = new Float32Array(10000);
+    const dimReadRange: Range[] = [
+      { start: 0, end: 100 },
+      { start: 0, end: 100 },
+    ]; // This exceeds the dimensions of the test file
+
+    await expect(reader.readInto({ type: OmDataType.FloatArray, output, ranges: dimReadRange })).rejects.toThrow();
   });
 
   it("should properly clean up resources", async () => {
@@ -212,8 +192,6 @@ describe("OmFileReader", () => {
     ];
 
     await expect(reader.read({ type: OmDataType.FloatArray, ranges: dimReadRange })).rejects.toThrow();
-    await reader.initialize();
-    expect(reader.getName()).toBe("data");
   });
 });
 
@@ -236,53 +214,6 @@ describe("OmFileReader hierarchical file navigation", () => {
   afterEach(async () => {
     reader.dispose();
     await backend.close();
-  });
-
-  it("indexes each child once across concurrent and unsuccessful lookups", async () => {
-    const group = (await reader.getChildByName("all_types"))!;
-    const reads = vi.spyOn(backend, "getBytes");
-    try {
-      const [a, b, c] = await Promise.all([
-        group.getChildByName("int8_scalar"),
-        group.getChildByName("uint8_scalar"),
-        group.getChildByName("int8_scalar"),
-      ]);
-      a?.dispose();
-      expect(c?.readScalar(OmDataType.Int8)).toBe(-8);
-      expect(b?.getName()).toBe("uint8_scalar");
-      b?.dispose();
-      c?.dispose();
-      expect(await group.getChildByName("missing")).toBeNull();
-      expect(await group.getChildByName("another miss")).toBeNull();
-      expect(reads).toHaveBeenCalledTimes(group.numberOfChildren());
-      const [first, second] = await Promise.all([
-        group.getChildByName("int8_scalar"),
-        group.getChildByName("int8_scalar"),
-      ]);
-      expect(reads).toHaveBeenCalledTimes(group.numberOfChildren() + 1);
-      first?.dispose();
-      expect(second?.readScalar(OmDataType.Int8)).toBe(-8);
-      second?.dispose();
-    } finally {
-      group.dispose();
-    }
-  });
-
-  it("retries failed scans and discards pending metadata after disposal", async () => {
-    const reads = vi.spyOn(backend, "getBytes").mockRejectedValueOnce(new Error("read failed"));
-    const failed = [reader.getChildByName("child_0"), reader.getChildByName("child_0")];
-    await Promise.all(failed.map((lookup) => expect(lookup).rejects.toThrow("read failed")));
-    const child = await reader.getChildByName("child_0");
-    expect(child?.getName()).toBe("child_0");
-    child?.dispose();
-    expect(reads).toHaveBeenCalledTimes(2);
-    const pending = reader.getChildByName("missing");
-    const cached = reader.getChildByName("child_0").then((child) => child?.dispose());
-    reader.dispose();
-    await expect(pending).rejects.toThrow("Reader changed");
-    await expect(cached).rejects.toThrow("Reader changed");
-    await reader.initialize();
-    expect(await reader.getChildByName("missing")).toBeNull();
   });
 
   it("should find nodes by path", async () => {

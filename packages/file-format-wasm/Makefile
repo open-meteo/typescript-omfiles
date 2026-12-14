@@ -7,6 +7,7 @@ EXPORTED_FUNCS = '[\
 	"_om_trailer_size",\
 	"_om_trailer_read",\
 	"_om_variable_init",\
+	"_om_variable_validate",\
 	"_om_variable_get_type",\
 	"_om_variable_get_dimensions_count",\
 	"_om_variable_get_dimensions",\
@@ -15,11 +16,11 @@ EXPORTED_FUNCS = '[\
 	"_om_variable_get_compression",\
 	"_om_variable_get_scale_factor",\
 	"_om_variable_get_add_offset",\
-	"_om_variable_get_dimensions",\
 	"_om_variable_get_children_count",\
 	"_om_variable_get_children",\
 	"_om_variable_get_scalar",\
 	"_om_decoder_init",\
+	"_om_decoder_size",\
 	"_om_decoder_init_index_read",\
 	"_om_decoder_init_data_read",\
 	"_om_decoder_read_buffer_size",\
@@ -36,51 +37,26 @@ RUNTIME_METHODS = '[\
 	"HEAPU8"\
 ]'
 
-INCLUDES = -I/src/om-file-format/c/include
+# Rust is built by scripts/build-wasm.sh on the host. Docker only links the
+# archive and creates the existing Emscripten Node/browser module factories.
+RUST_LIB ?= /rustlib/libom_file_format_core.a
+ASSERTIONS ?= 0
+CFLAGS = -O3 -msimd128 --no-entry \
+         -sASSERTIONS=$(ASSERTIONS) -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=16MB \
+         -sSTACK_SIZE=5MB -sWASM_BIGINT=1 -sFILESYSTEM=0 \
+         -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=OmFileFormat \
+         -sEXPORTED_FUNCTIONS=$(EXPORTED_FUNCS) \
+         -sEXPORTED_RUNTIME_METHODS=$(RUNTIME_METHODS)
 
-CFLAGS = $(INCLUDES) \
-			-msimd128 \
-			-mavx \
-			-mssse3 \
-			-O3 \
-			-finline-functions \
-			-flto \
-			-s ASSERTIONS=0 \
-			-s EXPORTED_FUNCTIONS=$(EXPORTED_FUNCS) \
-			-s EXPORTED_RUNTIME_METHODS=$(RUNTIME_METHODS) \
-			-s INITIAL_MEMORY=16MB \
-			-s ALLOW_MEMORY_GROWTH=1 \
-			-s WASM_BIGINT \
-			-s FILESYSTEM=0 \
-			-s ELIMINATE_DUPLICATE_FUNCTIONS=1 \
-			-s MODULARIZE=1 \
-			-s EXPORT_ES6=1 \
-			-s EXPORT_NAME="OmFileFormat"
-
-# Define the source files
-SRC_FILES = $(wildcard /src/om-file-format/c/src/*.c)
-
-OUT_DIR = dist
-OUT_JS_WEB = $(OUT_DIR)/om_file_format.web.js
-OUT_JS_NODE = $(OUT_DIR)/om_file_format.node.js
-
-OUT_JS = $(OUT_DIR)/om_file_format.js
-
-# Default targets
+.PHONY: all web node
 all: web node
+web: dist/om_file_format.web.js
+node: dist/om_file_format.node.js
 
-web: $(OUT_JS_WEB)
-node: $(OUT_JS_NODE)
+dist/om_file_format.web.js: $(RUST_LIB) Makefile
+	mkdir -p dist
+	$(EMCC) $(RUST_LIB) $(CFLAGS) -sENVIRONMENT=web -o $@
 
-$(OUT_JS_WEB): $(SRC_FILES) Makefile
-	mkdir -p $(OUT_DIR)
-	$(EMCC) $(SRC_FILES) $(CFLAGS) -s ENVIRONMENT=web -o $(OUT_JS_WEB)
-
-$(OUT_JS_NODE): $(SRC_FILES) Makefile
-	mkdir -p $(OUT_DIR)
-	$(EMCC) $(SRC_FILES) $(CFLAGS) -s ENVIRONMENT=node -o $(OUT_JS_NODE)
-
-
-# Clean target
-clean:
-	rm -rf $(OUT_DIR)/*
+dist/om_file_format.node.js: $(RUST_LIB) Makefile
+	mkdir -p dist
+	$(EMCC) $(RUST_LIB) $(CFLAGS) -sENVIRONMENT=node -o $@

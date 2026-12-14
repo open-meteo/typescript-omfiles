@@ -4,7 +4,7 @@ JavaScript/TypeScript bindings for the [Open-Meteo File Format](https://github.c
 
 ## Overview
 
-This library provides JavaScript/TypeScript bindings to the OmFileFormat C library through WebAssembly. It enables efficient reading of OmFile data in web browsers and Node.js environments.
+This library provides JavaScript/TypeScript bindings to the [Rust OM core](https://github.com/open-meteo/om-file-format-core-rs) through WebAssembly. It enables efficient reading of OmFile data in web browsers and Node.js environments.
 
 ## Features
 
@@ -111,4 +111,4 @@ const reader = await OmFileReader.create(backend);
 
 ## License
 
-This code depends on [TurboPFor](https://github.com/powturbo/TurboPFor-Integer-Compression) and [open-meteo](https://github.com/open-meteo/open-meteo) code; their license restrictions apply.
+This package is licensed under GPL-2.0-only. The Rust OM core is licensed under MIT.
