@@ -1,4 +1,13 @@
+export interface ReadExports {
+  _read_open(meta: number, size: number, pairs: number, rank: number, max: bigint, merge: bigint, prefetch: boolean): number;
+  _read_next(handle: number): number;
+  _read_length(handle: number): number;
+  _read_buffer(handle: number): number;
+  _read_close(handle: number): void;
+}
+
 export interface WasmModule {
+  read: ReadExports;
   _malloc(size: number): number;
   _free(ptr: number): void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -143,6 +152,7 @@ export function initWasm(): Promise<WasmModule> {
 
 function createWrappedModule(rawModule: RawWasmModule): WasmModule {
   return {
+    read: rawModule,
     // Memory management functions
     _malloc: rawModule._malloc,
     _free: rawModule._free,

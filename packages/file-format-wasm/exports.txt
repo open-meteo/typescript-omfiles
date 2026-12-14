@@ -25,3 +25,8 @@
 --export=om_decoder_decode_chunks
 --export=malloc
 --export=free
+--export=read_open
+--export=read_next
+--export=read_length
+--export=read_buffer
+--export=read_close

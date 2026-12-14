@@ -1,4 +1,6 @@
-interface RawWasmModule {
+type ReadExports = import("./wasm").ReadExports;
+
+interface RawWasmModule extends ReadExports {
   // Memory management
   _malloc(this: void, size: number): number;
   _free(this: void, ptr: number): void;
