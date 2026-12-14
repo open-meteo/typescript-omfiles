@@ -27,70 +27,44 @@ npm install @openmeteo/file-reader
 
 ## Usage
 
-Usage depends on the backend you want to use to access the data and the environment you are in (Node, Browser).
+### Local files and in-memory data
 
-### Node.js: Reading from a Local File
+In Node.js, pass a file path to `FileBackend`. In a browser, pass a `File` from a file input or a `Blob`. Both environments accept `Uint8Array` and `ArrayBuffer`.
+
+This example reads up to ten elements along each dimension of a floating-point array. Ranges use an exclusive end. Requesting every element of a large array can exhaust memory.
 
 ```typescript
-import { OmFileReader, FileBackend, OmDataType } from "@openmeteo/file-reader";
+import { FileBackend, OmDataType, OmFileReader } from "@openmeteo/file-reader";
 
 const backend = new FileBackend("/path/to/your/file.om");
 const reader = await OmFileReader.create(backend);
-// this selects all data of all dimensions
-// If the array you are reading is too big, this might result in OOM
-const readRanges = reader.getDimensions().map((dim) => {
-  return {
-    start: 0,
-    end: dim,
-  };
-});
-
-const data = await reader.read({ type: OmDataType.FloatArray, ranges: readRanges });
-console.log(data);
-```
-
-### Browser: Reading from a File Input
-
-```typescript
-import { OmFileReader, FileBackend, OmDataType } from "@openmeteo/file-reader";
-
-// Assume you have a <input type="file" id="fileInput" />
-const fileInput = document.getElementById("fileInput");
-fileInput.addEventListener("change", async (event) => {
-  const file = event.target.files[0];
-  const backend = new FileBackend(file);
-  const reader = await OmFileReader.create(backend);
-
-  // this selects all data of all dimensions
-  // If the array you are reading is too big, this might result in OOM
-  const readRanges = reader.getDimensions().map((dim) => {
-    return {
-      start: 0,
-      end: dim,
-    };
-  });
-
-  const data = await reader.read({ type: OmDataType.FloatArray, ranges: readRanges });
+try {
+  const ranges = reader.getDimensions().map((size) => ({ start: 0, end: Math.min(size, 10) }));
+  const data = await reader.read({ type: OmDataType.FloatArray, ranges });
   console.log(data);
+} finally {
+  reader.dispose();
+  await backend.close();
+}
+```
+
+### Partial reads over HTTP in a browser
+
+Use `OmHttpBackend` with a server that supports HEAD and byte ranges. `BrowserBlockCache` keys blocks by URL, so use an immutable URL for each file version. `withReader` disposes the reader after the callback completes.
+
+```typescript
+import { BrowserBlockCache, OmDataType, OmHttpBackend } from "@openmeteo/file-reader";
+
+const cache = new BrowserBlockCache();
+const http = new OmHttpBackend({ url: "https://example.com/data.om" });
+const point = await http.withReader(cache, (reader) => {
+  const ranges = reader.getDimensions().map(() => ({ start: 0, end: 1 }));
+  return reader.read({ type: OmDataType.FloatArray, ranges });
 });
+console.log(point);
 ```
 
-### In-Memory Data
-
-```typescript
-const buffer = new Uint8Array([...]); // Your OmFile data
-const backend = new FileBackend(buffer);
-const reader = await OmFileReader.create(backend);
-```
-
-### Remote HTTP File
-
-```typescript
-import { MemoryHttpBackend, OmFileReader } from "@openmeteo/file-reader";
-
-const backend = new MemoryHttpBackend({ url: "https://example.com/data.om" });
-const reader = await OmFileReader.create(backend);
-```
+For small files, `new MemoryHttpBackend({ url })` downloads the entire file into memory and works with `OmFileReader.create`.
 
 ## Development
 
