@@ -12,6 +12,19 @@ import {
 import { runLimited, throwIfAborted } from "./utils";
 import { WasmModule, initWasm, getWasmModule } from "./wasm";
 
+const arrayTypes = {
+  [OmDataType.Int8Array]: Int8Array,
+  [OmDataType.Uint8Array]: Uint8Array,
+  [OmDataType.Int16Array]: Int16Array,
+  [OmDataType.Uint16Array]: Uint16Array,
+  [OmDataType.Int32Array]: Int32Array,
+  [OmDataType.Uint32Array]: Uint32Array,
+  [OmDataType.Int64Array]: BigInt64Array,
+  [OmDataType.Uint64Array]: BigUint64Array,
+  [OmDataType.FloatArray]: Float32Array,
+  [OmDataType.DoubleArray]: Float64Array,
+};
+
 export class OmFileReader {
   private backend: OmFileReaderBackend;
   private wasm: WasmModule;
@@ -389,41 +402,16 @@ export class OmFileReader {
     size: number,
     useSharedBuffer = false
   ): OmDataTypeToTypedArray[T] {
-    if (useSharedBuffer && typeof SharedArrayBuffer === "undefined") {
+    const bytes = size * arrayTypes[dataType].BYTES_PER_ELEMENT;
+    const ArrayType: new (buffer: ArrayBufferLike) => TypedArray = arrayTypes[dataType];
+    if (!useSharedBuffer) return new ArrayType(new ArrayBuffer(bytes)) as OmDataTypeToTypedArray[T];
+    if (
+      typeof SharedArrayBuffer === "undefined" ||
+      (typeof crossOriginIsolated !== "undefined" && !crossOriginIsolated)
+    ) {
       throw new Error("SharedArrayBuffer is not available in this environment");
     }
-
-    // Type-safe mapping of data types to their constructors and byte sizes
-    const typeInfo = {
-      [this.wasm.DATA_TYPE_INT8_ARRAY]: { constructor: Int8Array<ArrayBufferLike>, bytes: 1 },
-      [this.wasm.DATA_TYPE_UINT8_ARRAY]: { constructor: Uint8Array<ArrayBufferLike>, bytes: 1 },
-      [this.wasm.DATA_TYPE_INT16_ARRAY]: { constructor: Int16Array<ArrayBufferLike>, bytes: 2 },
-      [this.wasm.DATA_TYPE_UINT16_ARRAY]: { constructor: Uint16Array<ArrayBufferLike>, bytes: 2 },
-      [this.wasm.DATA_TYPE_INT32_ARRAY]: { constructor: Int32Array<ArrayBufferLike>, bytes: 4 },
-      [this.wasm.DATA_TYPE_UINT32_ARRAY]: { constructor: Uint32Array<ArrayBufferLike>, bytes: 4 },
-      [this.wasm.DATA_TYPE_INT64_ARRAY]: { constructor: BigInt64Array<ArrayBufferLike>, bytes: 8 },
-      [this.wasm.DATA_TYPE_UINT64_ARRAY]: { constructor: BigUint64Array<ArrayBufferLike>, bytes: 8 },
-      [this.wasm.DATA_TYPE_FLOAT_ARRAY]: { constructor: Float32Array<ArrayBufferLike>, bytes: 4 },
-      [this.wasm.DATA_TYPE_DOUBLE_ARRAY]: { constructor: Float64Array<ArrayBufferLike>, bytes: 8 },
-    } as const;
-
-    const info = typeInfo[dataType];
-    const byteLength = size * info.bytes;
-
-    if (useSharedBuffer) {
-      // In browsers, crossOriginIsolated must be true; in Node, it's undefined (so skip check)
-      if (
-        typeof SharedArrayBuffer === "undefined" ||
-        (typeof crossOriginIsolated !== "undefined" && !crossOriginIsolated)
-      ) {
-        throw new Error("SharedArrayBuffer is not available in this environment");
-      }
-      const sharedBuffer = new SharedArrayBuffer(byteLength);
-      return new info.constructor(sharedBuffer) as OmDataTypeToTypedArray[T];
-    } else {
-      const normalBuffer = new ArrayBuffer(byteLength);
-      return new info.constructor(normalBuffer) as OmDataTypeToTypedArray[T];
-    }
+    return new ArrayType(new SharedArrayBuffer(bytes)) as OmDataTypeToTypedArray[T];
   }
 
   /**
@@ -488,7 +476,12 @@ export class OmFileReader {
       throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
     }
 
-    // Verify output size before starting
+    // JavaScript callers can supply a narrower view than the decoder writes.
+    const width = arrayTypes[type].BYTES_PER_ELEMENT;
+    if (output.BYTES_PER_ELEMENT !== width) {
+      throw new Error(`Expected an output array with ${width} bytes per element`);
+    }
+
     const totalElements = ranges.reduce((acc, r) => acc * Number(r.end - r.start), 1);
     if (output.length < totalElements) {
       throw new Error(`Output array is too small: needs ${totalElements} elements, has ${output.length}`);
@@ -502,7 +495,7 @@ export class OmFileReader {
         if (prefetch) {
           await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
         }
-        await this.decode(decoderPtr, output, totalElements, signal);
+        await this.decode(decoderPtr, output, totalElements * width, signal);
       },
       signal
     );
@@ -548,8 +541,7 @@ export class OmFileReader {
     }
   }
 
-  private async decode(decoderPtr: number, output: TypedArray, count: number, signal?: AbortSignal): Promise<void> {
-    const bytes = count * output.BYTES_PER_ELEMENT;
+  private async decode(decoderPtr: number, output: TypedArray, bytes: number, signal?: AbortSignal): Promise<void> {
     const outputPtr = this.allocate(bytes);
     let chunkBufferPtr = 0;
 
