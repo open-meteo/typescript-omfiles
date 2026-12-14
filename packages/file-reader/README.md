@@ -111,4 +111,4 @@ const reader = await OmFileReader.create(backend);
 
 ## License
 
-This package is licensed under GPL-2.0-only. The Rust OM core is licensed under MIT.
+This package is licensed under the [MIT License](LICENSE).

@@ -43,5 +43,5 @@
     "webassembly",
     "open-meteo"
   ],
-  "license": "GPL-2.0-only"
+  "license": "MIT"
 }
