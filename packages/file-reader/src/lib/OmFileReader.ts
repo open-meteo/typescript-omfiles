@@ -379,28 +379,31 @@ export class OmFileReader {
   }
 
   private async execute(
-    { ranges, ioSizeMax = 65536n, ioSizeMerge = 2048n, prefetch = true, prefetchConcurrency, signal }:
-      OmFilePrefetchReadOptions & { prefetch?: boolean },
-    output?: TypedArray
+    options: OmFilePrefetchReadOptions & { prefetch?: boolean },
+    output?: TypedArray,
+    // A cold automatic prefetch borrows the active read's immutable bounds.
+    bounds?: number
   ): Promise<void> {
     if (this.variable === null) throw new Error("Reader not initialized");
+    const { ranges, ioSizeMax = 65536n, ioSizeMerge = 2048n, prefetchConcurrency, signal } = options;
     const read = this.wasm;
-    const rank = ranges.length;
-    const selection = this.allocate(rank * 16);
+    const dims = this.variableDimensions();
+    const rank = dims.length;
+    const selection = bounds ?? this.allocate(rank * 16);
     const tasks: (() => Promise<void>)[] = [];
+    const seen = output ? undefined : new Set<number>();
+    let warm = !!output && options.prefetch !== false && !!this.backend.collectPrefetchTasks;
     let handle = 0;
     try {
-      const bounds = new BigUint64Array(read.bytes.buffer, selection, rank * 2);
-      for (let i = 0; i < rank; i++) {
-        bounds[2 * i] = BigInt(ranges[i].start);
-        bounds[2 * i + 1] = BigInt(ranges[i].end);
+      if (!bounds) {
+        const pairs = new BigUint64Array(read.bytes.buffer, selection, rank * 2);
+        for (let i = 0; i < rank; i++) {
+          pairs[2 * i] = BigInt(ranges[i].start);
+          pairs[2 * i + 1] = BigInt(ranges[i].end);
+        }
       }
       handle = read.read_open(this.variable, this.variableSize, selection, rank, ioSizeMax, ioSizeMerge, !output);
       if (!handle) throw new Error("Failed to allocate or initialize read operation");
-      if (output && prefetch && this.backend.collectPrefetchTasks) {
-        await this.execute({ ranges, ioSizeMax, ioSizeMerge, signal, prefetchConcurrency: prefetchConcurrency ?? 10 });
-        throwIfAborted(signal);
-      }
       for (;;) {
         const offset = read.read_next(handle);
         if (offset < -1) throw new Error(`Read failed: error code ${-2 - offset}`);
@@ -414,18 +417,25 @@ export class OmFileReader {
           break;
         }
         if (ptr) {
+          // Start parallel prefetch only on the first miss. A read already owns
+          // its plan and can finish even if the reader was replaced during I/O.
+          if (warm && this.dimensions === dims && !this.backend.isCached?.(offset, size)) {
+            warm = false;
+            await this.execute({ ranges, ioSizeMax, ioSizeMerge, signal, prefetchConcurrency }, undefined, selection);
+            throwIfAborted(signal);
+          }
           const data = await this.getBytes(offset, size, signal);
           this.wasm.bytes.set(data, ptr);
         } else {
-          tasks.push(...(await this.backend.collectPrefetchTasks!(offset, size, signal)));
+          for (const task of await this.backend.collectPrefetchTasks!(offset, size, signal, seen)) tasks.push(task);
         }
         throwIfAborted(signal);
       }
     } finally {
       if (handle) read.read_close(handle);
-      read.free(selection);
+      if (!bounds) read.free(selection);
     }
-    if (tasks.length) await runLimited(tasks, prefetchConcurrency ?? 20, signal);
+    if (tasks.length) await runLimited(tasks, prefetchConcurrency ?? (bounds ? 10 : 20), signal);
   }
 
   private allocate(size: number): number {

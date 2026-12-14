@@ -3,6 +3,8 @@ import path from "node:path";
 import { initWasm, WasmModule } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
+import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
+import { LruBlockCache } from "../lib/BlockCache";
 import { OmDataType } from "../lib/types";
 
 const ranges = [
@@ -91,6 +93,51 @@ describe("WASM memory", () => {
       await expect(reader.read({ type, ranges: [], signal: AbortSignal.abort() })).rejects.toThrow(/aborted/i);
       await expect(reader.readInto({ type, ranges, output: output.subarray(1) })).rejects.toThrow("too small");
       expect(tracked.calls()).toBe(calls);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("shares bounds on a cold miss and traverses a warmed selection only once", async () => {
+    const source = new FileBackendNode(fixture);
+    const cache = new LruBlockCache(16);
+    const backend = BlockCacheBackend.withBigIntKeys(source, cache, 0n);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    const options = { ranges, type: OmDataType.FloatArray } as const;
+    try {
+      await reader.initialize();
+      const before = tracked.calls();
+      expect(await reader.read(options)).toEqual(expected);
+      expect(tracked.calls() - before).toBe(3); // bounds, decode and prefetch
+      const warm = tracked.calls();
+      expect(await reader.read(options)).toEqual(expected);
+      expect(tracked.calls() - warm).toBe(2); // bounds and decode
+      cache.clear();
+      await reader.readPrefetch(options);
+      const after = tracked.calls();
+      expect(await reader.read(options)).toEqual(expected);
+      expect(tracked.calls() - after).toBe(2);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("keeps a pending read independent of mutable options and disposal during prefetch", async () => {
+    const backend = BlockCacheBackend.withBigIntKeys(new FileBackendNode(fixture), new LruBlockCache(16), 0n);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      const selection = ranges.map((range) => ({ ...range }));
+      const pending = reader.read({ ranges: selection, type: OmDataType.FloatArray });
+      selection[0].end = 1;
+      reader.dispose();
+      expect(await pending).toEqual(expected);
+      expect(tracked.live.size).toBe(0);
     } finally {
       reader.dispose();
       await backend.close();
