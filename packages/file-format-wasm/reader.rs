@@ -21,7 +21,7 @@ pub struct Read {
     output: Vec<u64>,
     output_bytes: usize,
     prefetch: bool,
-    started: bool,
+    buffer: *mut u8,
     len: usize,
 }
 
@@ -50,7 +50,7 @@ impl Read {
             input: Vec::new(),
             output,
             prefetch,
-            started: false,
+            buffer: ptr::null_mut(),
             len: 0,
         })
     }
@@ -72,13 +72,13 @@ impl Read {
     }
 
     fn next(&mut self) -> Result<f64> {
-        if self.started {
+        if self.len != 0 {
             self.consume()?;
         }
-        self.started = true;
         loop {
             let (range, fetch) = match self.cursor.current() {
                 None => {
+                    self.buffer = self.output.as_mut_ptr().cast();
                     self.len = self.output_bytes;
                     return Ok(-1.0);
                 }
@@ -92,6 +92,9 @@ impl Read {
                     .try_reserve(self.len.saturating_sub(self.input.len()))
                     .map_err(|_| ERROR_INVALID_PARAMETER)?;
                 self.input.resize(self.len, 0);
+                self.buffer = self.input.as_mut_ptr();
+            } else {
+                self.buffer = ptr::null_mut();
             }
             if self.len != 0 {
                 return Ok(range.start as f64);
@@ -153,12 +156,8 @@ pub extern "C" fn read_length(read: &Read) -> usize {
 
 // Null indicates a prefetch request. Only a completed contiguous read exposes output.
 #[no_mangle]
-pub extern "C" fn read_buffer(read: &mut Read) -> *mut u8 {
-    match read.cursor.current() {
-        None => read.output.as_mut_ptr().cast(),
-        Some(ReadStep::Data(_)) if read.prefetch => ptr::null_mut(),
-        _ => read.input.as_mut_ptr(),
-    }
+pub extern "C" fn read_buffer(read: &Read) -> *mut u8 {
+    read.buffer
 }
 
 /// # Safety

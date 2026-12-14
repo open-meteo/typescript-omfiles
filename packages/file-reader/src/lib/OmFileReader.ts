@@ -6,7 +6,6 @@ import {
   OmDataTypeToTypedArray,
   OmFileReadOptions,
   OmFileReadIntoOptions,
-  Range,
   OmFilePrefetchReadOptions,
 } from "./types";
 import { runLimited, throwIfAborted } from "./utils";
@@ -318,124 +317,82 @@ export class OmFileReader {
   async read<T extends keyof OmDataTypeToTypedArray>(
     options: OmFileReadOptions<T>
   ): Promise<OmDataTypeToTypedArray[T]> {
-    const {
-      type,
-      ranges,
-      prefetch = true,
-      prefetchConcurrency = 10,
-      intoSAB = false,
-      ioSizeMax = BigInt(65536),
-      ioSizeMerge = BigInt(2048),
-      signal,
-    } = options;
-
-    // Calculate output dimensions
-    const outDims = ranges.map((range) => Number(range.end - range.start));
-    const totalSize = outDims.reduce((a, b) => a * b, 1);
-
-    const output = this.allocateTypedArray(type, totalSize, intoSAB);
-
-    await this.readInto({ type, output, ranges, ioSizeMax, ioSizeMerge, prefetch, prefetchConcurrency, signal });
+    const count = this.validateSelection(options, options.type);
+    const output = this.allocateTypedArray(options.type, count, options.intoSAB);
+    await this.execute(options, output);
     return output;
   }
 
-  /**
-   * Reads into the start of the supplied view, leaving any unused elements unchanged.
-   *
-   * @param options Options for reading, including:
-   *   - type: The data type to read.
-   *   - output: The TypedArray to read data into.
-   *   - ranges: Array of dimension ranges to read.
-   *   - prefetch: Whether to prefetch data (default: true).
-   *   - ioSizeMax: Maximum I/O size (default: 65536).
-   *   - ioSizeMerge: Merge threshold for I/O operations (default: 2048).
-   */
+  /** Reads into the start of the supplied view, leaving unused elements unchanged. */
   async readInto<T extends keyof OmDataTypeToTypedArray>(options: OmFileReadIntoOptions<T>): Promise<void> {
-    const {
-      type,
-      output,
-      ranges,
-      prefetch = true,
-      prefetchConcurrency = 10,
-      ioSizeMax = BigInt(65536),
-      ioSizeMerge = BigInt(2048),
-      signal,
-    } = options;
-
-    if (this.dataType() !== type) {
-      throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
-    }
-
-    // JavaScript callers can supply a narrower view than the decoder writes.
+    const { type, output } = options;
+    const count = this.validateSelection(options, type);
     const width = arrayTypes[type].BYTES_PER_ELEMENT;
     if (output.BYTES_PER_ELEMENT !== width) {
       throw new Error(`Expected an output array with ${width} bytes per element`);
     }
-
-    const totalElements = ranges.reduce((acc, r) => acc * Number(r.end - r.start), 1);
-    if (output.length < totalElements) {
-      throw new Error(`Output array is too small: needs ${totalElements} elements, has ${output.length}`);
+    if (output.length < count) {
+      throw new Error(`Output array is too small: needs ${count} elements, has ${output.length}`);
     }
-
-    if (prefetch && this.backend.collectPrefetchTasks) {
-      await this.traverse(ranges, ioSizeMax, ioSizeMerge, signal, prefetchConcurrency);
-    }
-    await this.traverse(ranges, ioSizeMax, ioSizeMerge, signal, 0, output);
+    await this.execute(options, output);
   }
 
   /** Warm the backend cache without decoding the selection. */
   async readPrefetch(options: OmFilePrefetchReadOptions): Promise<void> {
-    const { ranges, prefetchConcurrency = 20, ioSizeMax = BigInt(65536), ioSizeMerge = BigInt(2048), signal } = options;
-    await this.traverse(ranges, ioSizeMax, ioSizeMerge, signal, prefetchConcurrency);
+    this.validateSelection(options);
+    if (this.backend.collectPrefetchTasks) await this.execute(options);
   }
 
-  private openRead(ranges: Range[], max: bigint, merge: bigint, prefetch: boolean): number {
-    if (this.variable === null) throw new Error("Reader not initialized");
+  private validateSelection(
+    { ranges, signal }: OmFilePrefetchReadOptions,
+    type?: keyof OmDataTypeToTypedArray
+  ): number {
+    throwIfAborted(signal);
+    if (type !== undefined && (this.dataType() !== type.valueOf())) {
+      throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
+    }
     const dims = this.variableDimensions();
-    if (ranges.length !== dims.length) {
+    if (!ranges.length || ranges.length !== dims.length) {
       throw new Error(`Mismatched dimensions: file has ${dims.length}, request has ${ranges.length}`);
     }
-    const ptr = this.allocate(ranges.length * 16);
-    try {
-      const bounds = new BigUint64Array(this.wasm.bytes.buffer, ptr, ranges.length * 2);
-      for (let i = 0; i < ranges.length; i++) {
-        const { start, end } = ranges[i];
-        if (start < 0 || end > dims[i] || start >= end) {
-          throw new Error(`Invalid range for dimension ${i}: ${JSON.stringify(ranges[i])}`);
-        }
-        bounds[2 * i] = BigInt(start);
-        bounds[2 * i + 1] = BigInt(end);
+    let count = 1;
+    for (let i = 0; i < ranges.length; i++) {
+      const { start, end } = ranges[i];
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > dims[i]) {
+        throw new RangeError(`Invalid range for dimension ${i}`);
       }
-      const handle = this.wasm.read_open(
-        this.variable,
-        this.variableSize,
-        ptr,
-        ranges.length,
-        max,
-        merge,
-        prefetch
-      );
-      if (!handle) throw new Error("Failed to allocate or initialize read operation");
-      return handle;
-    } finally {
-      this.wasm.free(ptr);
+      count *= end - start;
     }
+    // The module's linear memory is capped at 2 GiB. Prefetch has no output.
+    if (!Number.isSafeInteger(count) || (type !== undefined && count * arrayTypes[type].BYTES_PER_ELEMENT >= 2 ** 31)) {
+      throw new RangeError("Selection is too large");
+    }
+    return count;
   }
 
-  private async traverse(
-    ranges: Range[],
-    max: bigint,
-    merge: bigint,
-    signal: AbortSignal | undefined,
-    concurrency: number,
+  private async execute(
+    { ranges, ioSizeMax = 65536n, ioSizeMerge = 2048n, prefetch = true, prefetchConcurrency, signal }:
+      OmFilePrefetchReadOptions & { prefetch?: boolean },
     output?: TypedArray
   ): Promise<void> {
-    throwIfAborted(signal);
+    if (this.variable === null) throw new Error("Reader not initialized");
     const read = this.wasm;
+    const rank = ranges.length;
+    const selection = this.allocate(rank * 16);
     const tasks: (() => Promise<void>)[] = [];
-    const handle = this.openRead(ranges, max, merge, !output);
+    let handle = 0;
     try {
-      if (!output && !this.backend.collectPrefetchTasks) return;
+      const bounds = new BigUint64Array(read.bytes.buffer, selection, rank * 2);
+      for (let i = 0; i < rank; i++) {
+        bounds[2 * i] = BigInt(ranges[i].start);
+        bounds[2 * i + 1] = BigInt(ranges[i].end);
+      }
+      handle = read.read_open(this.variable, this.variableSize, selection, rank, ioSizeMax, ioSizeMerge, !output);
+      if (!handle) throw new Error("Failed to allocate or initialize read operation");
+      if (output && prefetch && this.backend.collectPrefetchTasks) {
+        await this.execute({ ranges, ioSizeMax, ioSizeMerge, signal, prefetchConcurrency: prefetchConcurrency ?? 10 });
+        throwIfAborted(signal);
+      }
       for (;;) {
         const offset = read.read_next(handle);
         if (offset < -1) throw new Error(`Read failed: error code ${-2 - offset}`);
@@ -457,9 +414,10 @@ export class OmFileReader {
         throwIfAborted(signal);
       }
     } finally {
-      read.read_close(handle);
+      if (handle) read.read_close(handle);
+      read.free(selection);
     }
-    if (tasks.length) await runLimited(tasks, concurrency, signal);
+    if (tasks.length) await runLimited(tasks, prefetchConcurrency ?? 20, signal);
   }
 
   private allocate(size: number): number {

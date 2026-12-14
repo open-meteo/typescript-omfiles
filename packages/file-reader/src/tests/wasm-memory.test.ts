@@ -72,6 +72,31 @@ describe("WASM memory", () => {
     }
   });
 
+  it("rejects invalid selections and cancellation before allocating or requesting input", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      const calls = tracked.calls();
+      const type = OmDataType.FloatArray;
+      const output = new Float32Array(25);
+      for (const end of [0, 0.5, NaN, Infinity, 2 ** 53]) {
+        const options = { type: OmDataType.FloatArray as const, ranges: [{ start: 0, end }, ranges[1]], output };
+        await expect(reader.read(options)).rejects.toThrow("Invalid range");
+        await expect(reader.readInto(options)).rejects.toThrow("Invalid range");
+        await expect(reader.readPrefetch(options)).rejects.toThrow("Invalid range");
+      }
+      await expect(reader.read({ type, ranges: [] })).rejects.toThrow("Mismatched dimensions");
+      await expect(reader.read({ type, ranges: [], signal: AbortSignal.abort() })).rejects.toThrow(/aborted/i);
+      await expect(reader.readInto({ type, ranges, output: output.subarray(1) })).rejects.toThrow("too small");
+      expect(tracked.calls()).toBe(calls);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
   it("only allocates and writes the selected prefix of an oversized view", async () => {
     const backend = new FileBackendNode(fixture);
     const reader = new OmFileReader(backend, wasm);

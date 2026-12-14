@@ -19,7 +19,7 @@ export interface WasmModule {
   om_variable_get_compression(variable: number): number;
   om_variable_get_scale_factor(variable: number): number;
   om_variable_get_add_offset(variable: number): number;
-  om_variable_get_dimensions_count(variable: number): number;
+  om_variable_get_dimensions_count(variable: number): bigint;
   om_variable_get_dimensions(variable: number): number;
   om_variable_get_chunks(variable: number): number;
   om_variable_get_name(variable: number, length: number): number;
