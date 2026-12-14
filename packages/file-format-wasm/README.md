@@ -1,37 +1,9 @@
-# Open-Meteo File-Format-Wasm
+# OM file reader runtime
 
-WebAssembly bindings for the [Open-Meteo File Format](https://github.com/open-meteo/om-file-format/).
+Internal WebAssembly runtime for [@openmeteo/file-reader](https://www.npmjs.com/package/@openmeteo/file-reader).
+Use the reader package for Node.js and browser applications. The runtime interface may change with the reader.
 
-## Overview
-
-This package provides WebAssembly bindings to the [Rust OM core](https://github.com/open-meteo/om-file-format-core-rs), enabling efficient reading of OmFile data in web browsers and Node.js environments. It is designed to be used by the `@openmeteo/file-reader` package, but can also be used independently.
-
-## Features
-
-- Direct WebAssembly bindings to the Rust OM core
-- High-performance data access
-- ES module format
-- Browser and Node.js compatibility
-
-## Installation
-
-```bash
-npm install @openmeteo/file-format-wasm
-```
-
-## Usage
-
-```javascript
-import OmFileFormat from "@openmeteo/file-format-wasm";
-
-// Initialize the WASM module
-const module = await OmFileFormat();
-
-// Use the raw WASM functions
-const headerSize = module._om_header_size();
-```
-
-## Building from Source
+## Building from source
 
 Follow the [repository setup](https://github.com/open-meteo/typescript-omfiles#development)
 and run `npm run build:wasm` from the repository root.

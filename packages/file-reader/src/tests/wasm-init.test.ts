@@ -12,7 +12,7 @@ describe("WASM initialization caching", () => {
 
   it("shares one initialization and completed module across callers", async () => {
     const { initWasm, getWasmModule } = await import("../lib/wasm");
-    const rawModule = { HEAPU8: new Uint8Array(16), _om_decoder_size: () => 128 };
+    const rawModule = { bytes: new Uint8Array(16) };
     let complete!: (value: typeof rawModule) => void;
     factory.mockReturnValue(new Promise<typeof rawModule>((resolve) => (complete = resolve)));
 
@@ -27,7 +27,7 @@ describe("WASM initialization caching", () => {
     complete(rawModule);
     const [module, concurrentModule] = await Promise.all([first, second]);
     expect(concurrentModule).toBe(module);
-    expect(module.HEAPU8).toBe(rawModule.HEAPU8);
+    expect(module.bytes).toBe(rawModule.bytes);
     expect(getWasmModule()).toBe(module);
     expect(await initWasm()).toBe(module);
     expect(factory).toHaveBeenCalledTimes(1);
@@ -38,7 +38,7 @@ describe("WASM initialization caching", () => {
     const cause = new Error("Initialization failed");
     factory
       .mockRejectedValueOnce(cause)
-      .mockResolvedValueOnce({ HEAPU8: new Uint8Array(16), _om_decoder_size: () => 128 });
+      .mockResolvedValueOnce({ bytes: new Uint8Array(16) });
 
     const first = initWasm();
     const second = initWasm();

@@ -26,17 +26,16 @@ function trackAllocations(wasm: WasmModule, failAt = Infinity, throws = false) {
     if (ptr) live.add(ptr);
     return ptr;
   };
-  tracked._malloc = (size) => allocate(() => wasm._malloc(size));
-  tracked.read = Object.create(wasm.read) as WasmModule["read"];
-  tracked.read._read_open = (...args) => allocate(() => wasm.read._read_open(...args));
-  tracked.read._read_close = (ptr) => {
+  tracked.malloc = (size) => allocate(() => wasm.malloc(size));
+  tracked.read_open = (...args) => allocate(() => wasm.read_open(...args));
+  tracked.read_close = (ptr) => {
     expect(live.delete(ptr), `close of unowned read ${ptr}`).toBe(true);
-    wasm.read._read_close(ptr);
+    wasm.read_close(ptr);
   };
-  tracked._free = (ptr) => {
+  tracked.free = (ptr) => {
     if (ptr) {
       expect(live.delete(ptr), `free of unowned pointer ${ptr}`).toBe(true);
-      wasm._free(ptr);
+      wasm.free(ptr);
     }
   };
   return { wasm: tracked, live, calls: () => calls };
@@ -49,20 +48,20 @@ describe("WASM memory", () => {
   });
 
   it("starts at 16 MiB and decodes correctly when an allocation grows memory", async () => {
-    expect(wasm.HEAPU8.byteLength).toBe(16 * 1024 * 1024);
+    expect(wasm.bytes.byteLength).toBe(16 * 1024 * 1024);
     const backend = new FileBackendNode(fixture);
     const reader = new OmFileReader(backend, wasm);
     try {
       await reader.initialize();
-      const oldHeap = wasm.HEAPU8;
+      const oldHeap = wasm.bytes;
       expect(reader.getDimensions()).toEqual([5, 5]);
-      const large = wasm._malloc(oldHeap.byteLength);
+      const large = wasm.malloc(oldHeap.byteLength);
       expect(large).toBeGreaterThan(0);
-      wasm._free(large);
+      wasm.free(large);
       const output = new Float32Array(25);
       await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });
-      expect(wasm.HEAPU8.buffer).not.toBe(oldHeap.buffer);
-      expect(wasm.HEAPU8.byteLength).toBeGreaterThan(16 * 1024 * 1024);
+      expect(wasm.bytes.buffer).not.toBe(oldHeap.buffer);
+      expect(wasm.bytes.byteLength).toBeGreaterThan(16 * 1024 * 1024);
       expect(output).toEqual(expected);
       expect(reader.getDimensions()).toEqual([5, 5]);
       expect(reader.getName()).toBe("data");
@@ -78,7 +77,7 @@ describe("WASM memory", () => {
     const reader = new OmFileReader(backend, wasm);
     try {
       await reader.initialize();
-      const heap = wasm.HEAPU8;
+      const heap = wasm.bytes;
       const narrow = new Uint8Array(25) as unknown as Float32Array;
       await expect(reader.readInto({ type: OmDataType.FloatArray, ranges, output: narrow })).rejects.toThrow(
         "4 bytes per element"
@@ -86,7 +85,7 @@ describe("WASM memory", () => {
       const storage = new Float32Array(heap.byteLength / 4 + 2).fill(-1);
       const output = storage.subarray(1, -1);
       await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });
-      expect(wasm.HEAPU8.buffer).toBe(heap.buffer);
+      expect(wasm.bytes.buffer).toBe(heap.buffer);
       expect(storage[0]).toBe(-1);
       expect(output.slice(0, 25)).toEqual(expected);
       expect(storage.subarray(26).every((v) => v === -1)).toBe(true);
@@ -128,11 +127,11 @@ describe("WASM memory", () => {
       backend.getBytes = (offset, size) => {
         backend.getBytes = original;
         reader.dispose();
-        const heap = wasm.HEAPU8;
-        const large = wasm._malloc(heap.byteLength);
+        const heap = wasm.bytes;
+        const large = wasm.malloc(heap.byteLength);
         expect(large).toBeGreaterThan(0);
-        wasm._free(large);
-        expect(wasm.HEAPU8.buffer).not.toBe(heap.buffer);
+        wasm.free(large);
+        expect(wasm.bytes.buffer).not.toBe(heap.buffer);
         return original(offset, size);
       };
       expect(await reader.read({ type: OmDataType.FloatArray, ranges, prefetch: false })).toEqual(expected);

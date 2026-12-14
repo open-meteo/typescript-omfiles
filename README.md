@@ -2,7 +2,6 @@
 
 [![Build and Test](https://github.com/open-meteo/typescript-omfiles/actions/workflows/build-and-test.yml/badge.svg)](https://github.com/open-meteo/typescript-omfiles/actions/workflows/build-and-test.yml)
 [![npm version](https://img.shields.io/npm/v/@openmeteo/file-reader?label=@openmeteo/file-reader)](https://www.npmjs.com/package/@openmeteo/file-reader)
-[![npm version](https://img.shields.io/npm/v/@openmeteo/file-format-wasm?label=@openmeteo/file-format-wasm)](https://www.npmjs.com/package/@openmeteo/file-format-wasm)
 
 > **⚠️ Notice:** This package is still under construction and not fully production ready yet. API changes may occur and some features might be incomplete.
 
@@ -12,7 +11,7 @@ This project provides JavaScript/TypeScript support for reading and processing O
 
 The repository is structured into two separate packages:
 
-1. **file-format-wasm**: WebAssembly bindings for the [Rust OM core](https://github.com/open-meteo/om-file-format-core-rs)
+1. **file-format-wasm**: Internal WebAssembly bindings for the [Rust OM core](https://github.com/open-meteo/om-file-format-core-rs)
 2. **file-reader**: JavaScript/TypeScript API for working with OmFile data
 
 ## Features
