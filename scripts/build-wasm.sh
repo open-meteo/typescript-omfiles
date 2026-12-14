@@ -12,9 +12,8 @@ mkdir -p dist ../../target
 # Link the adapter as an archive to keep unrelated core ABI symbols private.
 rustc --edition 2021 --target "$target" -O --crate-type staticlib -Ctarget-feature=+simd128 \
   --extern om_file_format_core="$release/libom_file_format_core.rlib" reader.rs -o ../../target/libreader.a
-rustc --edition 2021 --target "$target" -O --crate-type cdylib -Cstrip=symbols -Clink-arg=--compress-relocations \
-  -Ctarget-feature=+simd128 -Clink-arg=--initial-memory=16777216 -Clink-arg=--max-memory=2147483648 \
-  -Clink-arg=@exports.txt -Clink-arg=../../target/libreader.a \
-  allocator.rs -o dist/om_file_format.wasm
+# Use Rust's bundled linker and preserve the wasm32 target's stack layout.
+"$(rustc --print target-libdir)/../bin/rust-lld" -flavor wasm --no-entry --strip-all --compress-relocations \
+  -z stack-size=1048576 --stack-first --initial-memory=16777216 --max-memory=2147483648 @exports.txt ../../target/libreader.a -o dist/om_file_format.wasm
 cp src/*.js dist/
 cp "$core/LICENSE" dist/LICENSE.om-file-format-core

@@ -4,15 +4,99 @@
 
 use om_file_format_core::{
     array::{IoLimits, ReadPlan, ReadStep, ReadTraversal, Scratch},
-    format::VariableView,
+    format::{FileRange, VariableView},
     OmError_t::{self as Error, ERROR_INVALID_PARAMETER},
 };
 use std::{
     alloc::{alloc, Layout},
-    mem, ptr, slice,
+    mem,
+    ops::Range,
+    ptr,
 };
 
 type Result<T> = std::result::Result<T, Error>;
+
+// Both handle types must report allocation failure without trapping WASM.
+fn handle<T>(value: T) -> *mut T {
+    let layout = Layout::new::<T>();
+    assert_ne!(layout.size(), 0);
+    // SAFETY: the layout is nonempty and the value is initialized before
+    // handing ownership to the matching close function.
+    unsafe {
+        let ptr = alloc(layout).cast::<T>();
+        if !ptr.is_null() {
+            ptr.write(value);
+        }
+        ptr
+    }
+}
+
+#[derive(Default)]
+pub struct Variable {
+    bytes: Vec<u8>,
+    fields: [u64; 2],
+    ranges: Vec<Range<u64>>,
+}
+
+#[no_mangle]
+pub extern "C" fn variable_new() -> *mut Variable {
+    handle(Variable::default())
+}
+
+// A new variable receives the trailer (root only), then the record. After
+// validation the record stays in place until variable_close.
+#[no_mangle]
+pub extern "C" fn variable_buffer(variable: &mut Variable, size: usize) -> *mut u8 {
+    let bytes = &mut variable.bytes;
+    if bytes
+        .try_reserve_exact(size.saturating_sub(bytes.len()))
+        .is_err()
+    {
+        return ptr::null_mut();
+    }
+    bytes.resize(size, 0);
+    bytes.as_mut_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn variable_trailer(variable: &mut Variable) -> *const u64 {
+    let Ok(root) = FileRange::from_trailer(&variable.bytes) else {
+        return ptr::null();
+    };
+    variable.fields = [root.offset, root.size];
+    variable.fields.as_ptr()
+}
+
+// Return aligned scratch for synchronous metadata getters.
+#[no_mangle]
+pub extern "C" fn variable_validate(variable: &mut Variable) -> isize {
+    let Ok(view) = VariableView::parse(&variable.bytes) else {
+        return -1;
+    };
+    let rank = view.dimensions().len();
+    if variable.ranges.try_reserve_exact(rank).is_err() {
+        return 0;
+    }
+    variable.ranges.resize(rank, 0..0);
+    variable.fields.as_mut_ptr() as isize
+}
+
+// JS supplies validated safe integers. The core checks the resulting ranges
+// when read_open synchronously copies the selection into its owned plan.
+#[no_mangle]
+pub extern "C" fn variable_range(variable: &mut Variable, axis: usize, start: f64, end: f64) {
+    if let Some(range) = variable.ranges.get_mut(axis) {
+        *range = start as u64..end as u64;
+    }
+}
+
+/// # Safety
+/// Consume a live variable_new handle exactly once.
+#[no_mangle]
+pub unsafe extern "C" fn variable_close(variable: *mut Variable) {
+    // SAFETY: handle allocated and initialized a Variable with the global allocator.
+    unsafe { drop(Box::from_raw(variable)) };
+}
 
 pub struct Read {
     cursor: ReadTraversal,
@@ -28,16 +112,11 @@ pub struct Read {
 impl Read {
     fn new(
         view: VariableView<'_>,
-        selection: &[[u64; 2]],
+        ranges: &[Range<u64>],
         limits: IoLimits,
         prefetch: bool,
     ) -> Result<Self> {
-        let mut ranges = Vec::new();
-        ranges
-            .try_reserve_exact(selection.len())
-            .map_err(|_| ERROR_INVALID_PARAMETER)?;
-        ranges.extend(selection.iter().map(|&[start, end]| start..end));
-        let plan = ReadPlan::contiguous(view, &ranges, limits)?;
+        let plan = ReadPlan::contiguous(view, ranges, limits)?;
         let mut output = Vec::new();
         let output_bytes = if prefetch { 0 } else { plan.output_bytes() };
         output
@@ -106,42 +185,13 @@ impl Read {
 
 /// Positive handles fit below the module's 2 GiB limit. Zero signals a
 /// failed handle allocation and negative values preserve the core error.
-///
-/// # Safety
-/// Pass valid metadata bytes and rank aligned pairs of u64 bounds. Both
-/// spans are borrowed only until this function returns.
 #[no_mangle]
-pub unsafe extern "C" fn read_open(
-    meta: *const u8,
-    size: usize,
-    pairs: *const [u64; 2],
-    rank: usize,
-    max: u64,
-    merge: u64,
-    prefetch: bool,
-) -> isize {
-    // SAFETY: the caller supplies both live, aligned spans for this call.
-    let (metadata, selection) = unsafe {
-        (
-            slice::from_raw_parts(meta, size),
-            slice::from_raw_parts(pairs, rank),
-        )
-    };
-    let read = match VariableView::parse(metadata)
-        .and_then(|view| Read::new(view, selection, IoLimits { max, merge }, prefetch))
+pub extern "C" fn read_open(variable: &Variable, max: u64, merge: u64, prefetch: bool) -> isize {
+    match VariableView::parse(&variable.bytes)
+        .and_then(|view| Read::new(view, &variable.ranges, IoLimits { max, merge }, prefetch))
     {
-        Ok(read) => read,
-        Err(error) => return -(error as isize),
-    };
-    // Use fallible allocation for the handle as well as the buffers.
-    // SAFETY: Read has nonzero size. Initialize the allocation before
-    // passing ownership to the host, which releases it via read_close.
-    unsafe {
-        let handle = alloc(Layout::new::<Read>()).cast::<Read>();
-        if !handle.is_null() {
-            handle.write(read);
-        }
-        handle as isize
+        Ok(read) => handle(read) as isize,
+        Err(error) => -(error as isize),
     }
 }
 

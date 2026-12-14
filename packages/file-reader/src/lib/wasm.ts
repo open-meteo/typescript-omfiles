@@ -1,18 +1,14 @@
 export interface WasmModule {
   readonly bytes: Uint8Array;
   readonly view: DataView;
-  malloc(size: number): number;
-  free(ptr: number): void;
+  variable_new(): number;
+  variable_buffer(variable: number, size: number): number;
+  variable_trailer(variable: number): number;
+  variable_validate(variable: number): number;
+  variable_range(variable: number, axis: number, start: number, end: number): void;
+  variable_close(variable: number): void;
 
-  read_open(
-    meta: number,
-    size: number,
-    pairs: number,
-    rank: number,
-    max: bigint,
-    merge: bigint,
-    prefetch: boolean
-  ): number;
+  read_open(variable: number, max: bigint, merge: bigint, prefetch: boolean): number;
   read_next(handle: number): number;
   read_length(handle: number): number;
   read_buffer(handle: number): number;
@@ -21,8 +17,6 @@ export interface WasmModule {
   om_header_size(): number;
   om_header_type(ptr: number): number;
   om_trailer_size(): number;
-  om_trailer_read(trailerPtr: number, offsetPtr: number, sizePtr: number): number;
-  om_variable_validate(dataPtr: number, size: bigint): number;
   om_variable_get_type(variable: number): number;
   om_variable_get_compression(variable: number): number;
   om_variable_get_scale_factor(variable: number): number;

@@ -1,8 +1,6 @@
 --export=om_header_size
 --export=om_header_type
 --export=om_trailer_size
---export=om_trailer_read
---export=om_variable_validate
 --export=om_variable_get_type
 --export=om_variable_get_dimensions_count
 --export=om_variable_get_dimensions
@@ -14,10 +12,14 @@
 --export=om_variable_get_children_count
 --export=om_variable_get_children
 --export=om_variable_get_scalar
---export=malloc
---export=free
 --export=read_open
 --export=read_next
 --export=read_length
 --export=read_buffer
 --export=read_close
+--export=variable_new
+--export=variable_buffer
+--export=variable_trailer
+--export=variable_validate
+--export=variable_range
+--export=variable_close
