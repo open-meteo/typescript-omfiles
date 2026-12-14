@@ -171,6 +171,47 @@ describe("WASM memory", () => {
     expect(tracked.live.size).toBe(0);
   });
 
+  it("releases replaced metadata and intermediate path components", async () => {
+    const backend = new FileBackendNode(path.join(__dirname, "../../test-data/hierarchical.om"));
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      await reader.initialize();
+      expect(tracked.live.size).toBe(1);
+      const scalar = await reader.findByPath("all_types/int8_scalar");
+      try {
+        expect(scalar?.readScalar(OmDataType.Int8)).toBe(-8);
+        expect(tracked.live.size).toBe(2);
+      } finally {
+        scalar?.dispose();
+      }
+      expect(await reader.findByPath("all_types/missing")).toBeNull();
+      expect(tracked.live.size).toBe(1);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("keeps the previous variable when replacement metadata is invalid", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      backend.getBytes = (_offset, size) => Promise.resolve(new Uint8Array(size));
+      await expect(reader.initialize()).rejects.toThrow("Not a valid OM file");
+      expect(reader.getName()).toBe("data");
+      expect(tracked.live.size).toBe(1);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
   const operations = [
     {
       name: "decoding",
@@ -224,7 +265,9 @@ describe("WASM memory", () => {
           return tracked.calls();
         };
         const count = await run();
-        expect(count).toBeGreaterThan(operation.name === "decoding" ? 8 : 10);
+        // A read owns the trailer, record, selection and operation handle.
+        if (operation.name === "decoding") expect(count).toBe(4);
+        else expect(count).toBeGreaterThan(10);
         for (let failAt = 1; failAt <= count; failAt++) await run(failAt);
         // Failures must leave the shared WASM module usable.
         await run();

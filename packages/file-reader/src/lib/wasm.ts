@@ -1,4 +1,5 @@
 export interface ReadExports {
+  readonly view: DataView;
   _read_open(meta: number, size: number, pairs: number, rank: number, max: bigint, merge: bigint, prefetch: boolean): number;
   _read_next(handle: number): number;
   _read_length(handle: number): number;

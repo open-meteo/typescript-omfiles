@@ -18,6 +18,10 @@ export function factory(load) {
     }
 
     const module = {
+      get view() {
+        refresh();
+        return view;
+      },
       get HEAPU8() {
         refresh();
         return heap;
