@@ -356,7 +356,7 @@ export class OmFileReader {
     type?: keyof OmDataTypeToTypedArray
   ): number {
     throwIfAborted(signal);
-    if (type !== undefined && (this.dataType() !== type.valueOf())) {
+    if (type !== undefined && this.dataType() !== type.valueOf()) {
       throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
     }
     const dims = this.variableDimensions();
@@ -403,7 +403,8 @@ export class OmFileReader {
         }
       }
       handle = read.read_open(this.variable, this.variableSize, selection, rank, ioSizeMax, ioSizeMerge, !output);
-      if (!handle) throw new Error("Failed to allocate or initialize read operation");
+      if (handle === 0) throw new Error("Failed to allocate read handle");
+      if (handle < 0) throw new Error(`Failed to allocate or initialize read operation (error code ${-handle})`);
       for (;;) {
         const offset = read.read_next(handle);
         if (offset < -1) throw new Error(`Read failed: error code ${-2 - offset}`);
@@ -432,7 +433,7 @@ export class OmFileReader {
         throwIfAborted(signal);
       }
     } finally {
-      if (handle) read.read_close(handle);
+      if (handle > 0) read.read_close(handle);
       if (!bounds) read.free(selection);
     }
     if (tasks.length) await runLimited(tasks, prefetchConcurrency ?? (bounds ? 10 : 20), signal);

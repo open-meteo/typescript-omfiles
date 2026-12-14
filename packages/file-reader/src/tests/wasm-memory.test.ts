@@ -25,7 +25,7 @@ function trackAllocations(wasm: WasmModule, failAt = Infinity, throws = false) {
       return 0;
     }
     const ptr = create();
-    if (ptr) live.add(ptr);
+    if (ptr > 0) live.add(ptr);
     return ptr;
   };
   tracked.malloc = (size) => allocate(() => wasm.malloc(size));
@@ -138,6 +138,23 @@ describe("WASM memory", () => {
       reader.dispose();
       expect(await pending).toEqual(expected);
       expect(tracked.live.size).toBe(0);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("preserves planning errors without treating them as handles", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      const open = tracked.wasm.read_open.bind(tracked.wasm);
+      // A shorter, still valid span deliberately disagrees with the record rank.
+      tracked.wasm.read_open = (meta, size, pairs, rank, ...rest) => open(meta, size, pairs, rank - 1, ...rest);
+      await expect(reader.read({ type: OmDataType.FloatArray, ranges })).rejects.toThrow("error code 6");
+      expect(tracked.live.size).toBe(1);
     } finally {
       reader.dispose();
       await backend.close();

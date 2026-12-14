@@ -104,6 +104,9 @@ impl Read {
     }
 }
 
+/// Positive handles fit below the module's 2 GiB limit. Zero signals a
+/// failed handle allocation and negative values preserve the core error.
+///
 /// # Safety
 /// Pass valid metadata bytes and rank aligned pairs of u64 bounds. Both
 /// spans are borrowed only until this function returns.
@@ -116,7 +119,7 @@ pub unsafe extern "C" fn read_open(
     max: u64,
     merge: u64,
     prefetch: bool,
-) -> *mut Read {
+) -> isize {
     // SAFETY: the caller supplies both live, aligned spans for this call.
     let (metadata, selection) = unsafe {
         (
@@ -124,11 +127,11 @@ pub unsafe extern "C" fn read_open(
             slice::from_raw_parts(pairs, rank),
         )
     };
-    let Ok(view) = VariableView::parse(metadata) else {
-        return ptr::null_mut();
-    };
-    let Ok(read) = Read::new(view, selection, IoLimits { max, merge }, prefetch) else {
-        return ptr::null_mut();
+    let read = match VariableView::parse(metadata)
+        .and_then(|view| Read::new(view, selection, IoLimits { max, merge }, prefetch))
+    {
+        Ok(read) => read,
+        Err(error) => return -(error as isize),
     };
     // Use fallible allocation for the handle as well as the buffers.
     // SAFETY: Read has nonzero size. Initialize the allocation before
@@ -138,7 +141,7 @@ pub unsafe extern "C" fn read_open(
         if !handle.is_null() {
             handle.write(read);
         }
-        handle
+        handle as isize
     }
 }
 

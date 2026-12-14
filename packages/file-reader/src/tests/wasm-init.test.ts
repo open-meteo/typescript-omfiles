@@ -36,9 +36,7 @@ describe("WASM initialization caching", () => {
   it("shares initialization failures and allows a subsequent retry", async () => {
     const { initWasm, getWasmModule } = await import("../lib/wasm");
     const cause = new Error("Initialization failed");
-    factory
-      .mockRejectedValueOnce(cause)
-      .mockResolvedValueOnce({ bytes: new Uint8Array(16) });
+    factory.mockRejectedValueOnce(cause).mockResolvedValueOnce({ bytes: new Uint8Array(16) });
 
     const first = initWasm();
     const second = initWasm();

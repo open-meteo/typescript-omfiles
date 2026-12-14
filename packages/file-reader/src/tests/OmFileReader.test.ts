@@ -236,7 +236,10 @@ describe("OmFileReader hierarchical file navigation", () => {
       expect(await group.getChildByName("missing")).toBeNull();
       expect(await group.getChildByName("another miss")).toBeNull();
       expect(reads).toHaveBeenCalledTimes(group.numberOfChildren());
-      const [first, second] = await Promise.all([group.getChildByName("int8_scalar"), group.getChildByName("int8_scalar")]);
+      const [first, second] = await Promise.all([
+        group.getChildByName("int8_scalar"),
+        group.getChildByName("int8_scalar"),
+      ]);
       first?.dispose();
       expect(second?.readScalar(OmDataType.Int8)).toBe(-8);
       second?.dispose();

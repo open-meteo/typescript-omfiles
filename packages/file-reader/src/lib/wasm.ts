@@ -4,7 +4,15 @@ export interface WasmModule {
   malloc(size: number): number;
   free(ptr: number): void;
 
-  read_open(meta: number, size: number, pairs: number, rank: number, max: bigint, merge: bigint, prefetch: boolean): number;
+  read_open(
+    meta: number,
+    size: number,
+    pairs: number,
+    rank: number,
+    max: bigint,
+    merge: bigint,
+    prefetch: boolean
+  ): number;
   read_next(handle: number): number;
   read_length(handle: number): number;
   read_buffer(handle: number): number;
