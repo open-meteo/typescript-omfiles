@@ -597,18 +597,18 @@ export class OmFileReader {
         decoderPtr,
         async (dataReadPtr) => {
           const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
-          const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
+          const dataCount = this.wasm.getValue(dataReadPtr + 8, "i64") as bigint;
           const chunkIndexPtr = dataReadPtr + 32; // offset(8), count(8), indexRange(16)
 
           // Get the compressed data from the backend
-          const dataBlockPtr = await this._readDataBlock(dataOffset, dataCount, signal);
+          const dataBlockPtr = await this._readDataBlock(dataOffset, Number(dataCount), signal);
 
           try {
             const success = this.wasm.om_decoder_decode_chunks(
               decoderPtr,
               chunkIndexPtr,
               dataBlockPtr,
-              BigInt(dataCount),
+              dataCount,
               outputPtr,
               chunkBufferPtr,
               errorPtr
@@ -660,12 +660,14 @@ export class OmFileReader {
     const counts = offsets + nDims * 8;
     let decoder = 0;
     try {
-      for (const [i, { start, end }] of ranges.entries()) {
+      const selection = new BigUint64Array(this.wasm.HEAPU8.buffer, offsets, nDims * 2);
+      for (let i = 0; i < nDims; i++) {
+        const { start, end } = ranges[i];
         if (start < 0 || end > fileDims[i] || start >= end) {
           throw new Error(`Invalid range for dimension ${i}: ${JSON.stringify(ranges[i])}`);
         }
-        this.wasm.setValue(offsets + i * 8, BigInt(start), "i64");
-        this.wasm.setValue(counts + i * 8, BigInt(end - start), "i64");
+        selection[i] = BigInt(start);
+        selection[nDims + i] = BigInt(end - start);
       }
 
       decoder = this.allocate(this.wasm.sizeof_decoder);
@@ -693,7 +695,7 @@ export class OmFileReader {
 
   private async _iterateDataBlocks(
     decoderPtr: number,
-    callback: (dataReadPtr: number, indexDataPtr: number, indexCount: bigint) => Promise<void>,
+    callback: (dataReadPtr: number) => Promise<void>,
     signal?: AbortSignal
   ): Promise<void> {
     const errorPtr = this.allocate(4);
@@ -706,20 +708,20 @@ export class OmFileReader {
       while (this.wasm.om_decoder_next_index_read(decoderPtr, indexReadPtr)) {
         throwIfAborted(signal);
         const indexOffset = Number(this.wasm.getValue(indexReadPtr, "i64"));
-        const indexCount = Number(this.wasm.getValue(indexReadPtr + 8, "i64"));
+        const indexCount = this.wasm.getValue(indexReadPtr + 8, "i64") as bigint;
 
         // Get bytes for index-read
-        const indexDataPtr = await this._readDataBlock(indexOffset, indexCount, signal);
+        const indexDataPtr = await this._readDataBlock(indexOffset, Number(indexCount), signal);
         let dataReadPtr = 0;
 
         try {
           dataReadPtr = this.newDataRead(indexReadPtr);
           // Loop over data blocks described by this index block
           while (
-            this.wasm.om_decoder_next_data_read(decoderPtr, dataReadPtr, indexDataPtr, BigInt(indexCount), errorPtr)
+            this.wasm.om_decoder_next_data_read(decoderPtr, dataReadPtr, indexDataPtr, indexCount, errorPtr)
           ) {
             throwIfAborted(signal);
-            await callback(dataReadPtr, indexDataPtr, BigInt(indexCount));
+            await callback(dataReadPtr);
           }
 
           // Check for errors after the data_read loop finishes for this index block
