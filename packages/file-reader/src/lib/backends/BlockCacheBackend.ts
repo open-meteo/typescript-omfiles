@@ -64,14 +64,13 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     return { start, end };
   }
 
-  /**
-   * Get the block index (from end) that contains a given offset.
-   */
-  private getBlockIdxFromEnd(offset: number, fileSize: number): number {
+  /** Inclusive block indices, numbered backwards from the end of the file. */
+  private blockIndices(offset: number, size: number, fileSize: number) {
     const blockSize = this.cache.blockSize();
-    // Distance from end of file to end of the byte at offset
-    const distanceFromEnd = fileSize - offset - 1;
-    return Math.floor(distanceFromEnd / blockSize);
+    return {
+      first: Math.floor((fileSize - offset - size) / blockSize),
+      last: Math.floor((fileSize - offset - 1) / blockSize),
+    };
   }
 
   async count(signal?: AbortSignal): Promise<number> {
@@ -98,45 +97,36 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
    * share its index blocks, so one of them being abandoned must not fail the
    * other.
    */
-  private getBlock(blockIdxFromEnd: number, fileSize: number, signal?: AbortSignal): Promise<Uint8Array> {
-    const { start, end } = this.getBlockRange(blockIdxFromEnd, fileSize);
-    const key = this.getBlockKey(blockIdxFromEnd);
-    return this.cache.get(
-      key,
+  private getBlock(block: number, fileSize: number, signal?: AbortSignal) {
+    const { start, end } = this.getBlockRange(block, fileSize);
+    const data = this.cache.get(
+      this.getBlockKey(block),
       (fetchSignal) => this.backend.getBytes(start, end - start, fetchSignal),
       fileSize,
       signal
     );
+    return { start, end, data };
   }
 
   async getBytes(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
     throwIfAborted(signal);
     const fileSize = this.cachedCount ?? (await this.count(signal));
 
-    const startBlockFromEnd = this.getBlockIdxFromEnd(offset + size - 1, fileSize);
-    const endBlockFromEnd = this.getBlockIdxFromEnd(offset, fileSize);
-
-    // Single block fast path
-    if (startBlockFromEnd === endBlockFromEnd) {
-      const { start: blockStart } = this.getBlockRange(startBlockFromEnd, fileSize);
-      const block = await this.getBlock(startBlockFromEnd, fileSize, signal);
-      const blockOffset = offset - blockStart;
-      return block.subarray(blockOffset, blockOffset + size);
+    const { first, last } = this.blockIndices(offset, size, fileSize);
+    if (first === last) {
+      const { start, data } = this.getBlock(first, fileSize, signal);
+      return (await data).subarray(offset - start, offset - start + size);
     }
 
-    // Multi-block path - iterate from lowest block index (closest to end) to highest
     const output = new Uint8Array(size);
     const promises: Promise<void>[] = [];
-
-    for (let blockIdxFromEnd = startBlockFromEnd; blockIdxFromEnd <= endBlockFromEnd; blockIdxFromEnd++) {
-      const { start: blockStart, end: blockEnd } = this.getBlockRange(blockIdxFromEnd, fileSize);
-
+    for (let block = first; block <= last; block++) {
+      const { start, end, data } = this.getBlock(block, fileSize, signal);
       promises.push(
-        this.getBlock(blockIdxFromEnd, fileSize, signal).then((block) => {
-          const srcStart = Math.max(offset, blockStart) - blockStart;
-          const dstStart = Math.max(blockStart, offset) - offset;
-          const len = Math.min(blockEnd - blockStart - srcStart, size - dstStart);
-          output.set(block.subarray(srcStart, srcStart + len), dstStart);
+        data.then((bytes) => {
+          const from = Math.max(start, offset);
+          const to = Math.min(end, offset + size);
+          output.set(bytes.subarray(from - start, to - start), from - offset);
         })
       );
     }
@@ -148,8 +138,7 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
   isCached(offset: number, size: number): boolean {
     const fileSize = this.cachedCount;
     if (fileSize === null || !this.cache.has) return false;
-    const first = this.getBlockIdxFromEnd(offset + size - 1, fileSize);
-    const last = this.getBlockIdxFromEnd(offset, fileSize);
+    const { first, last } = this.blockIndices(offset, size, fileSize);
     for (let block = first; block <= last; block++) {
       if (!this.cache.has(this.getBlockKey(block))) return false;
     }
@@ -168,12 +157,10 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
   ): Promise<(() => Promise<void>)[]> {
     throwIfAborted(signal);
     const fileSize = this.cachedCount ?? (await this.count(signal));
-    const startBlockFromEnd = this.getBlockIdxFromEnd(offset + size - 1, fileSize);
-    const endBlockFromEnd = this.getBlockIdxFromEnd(offset, fileSize);
-
+    const { first, last } = this.blockIndices(offset, size, fileSize);
     const tasks: (() => Promise<void>)[] = [];
 
-    for (let block = startBlockFromEnd; block <= endBlockFromEnd; block++) {
+    for (let block = first; block <= last; block++) {
       if (seen?.has(block)) continue;
       const key = this.getBlockKey(block);
       if (this.cache.has?.(key, true)) continue;

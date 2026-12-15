@@ -44,6 +44,17 @@ const makeBackend = () => {
 };
 
 describe("BlockCacheBackend – shared block fetches", () => {
+  it("uses the same file-relative boundaries for reads, residency and prefetch", async () => {
+    const bytes = Uint8Array.from({ length: 35 }, (_, i) => i);
+    const cached = BlockCacheBackend.withBigIntKeys(new FileBackend(bytes), new LruBlockCache(16), 0n);
+    const tasks = await cached.collectPrefetchTasks(3, 16);
+    await Promise.all(tasks.map((task) => task()));
+    expect(cached.isCached(3, 16)).toBe(true);
+    expect(cached.isCached(2, 17)).toBe(false);
+    expect(cached.isCached(3, 17)).toBe(false);
+    expect(await cached.getBytes(1, 32)).toEqual(bytes.slice(1, 33));
+  });
+
   it("schedules only missing blocks once per operation, even for overlapping ranges", async () => {
     const { backend, cached } = makeBackend();
     const seen = new Set<number>();
