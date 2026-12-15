@@ -544,6 +544,7 @@ export class OmFileReader {
         const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
         const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
 
+        if (dataCount === 0) return;
         const tasks = await this.backend.collectPrefetchTasks!(dataOffset, dataCount, signal, seen);
         for (const task of tasks) allTasks.push(task);
       },
@@ -580,6 +581,7 @@ export class OmFileReader {
           // Index reads already go through the cache. Start a separate prefetch
           // traversal only when the first missing payload needs parallel I/O.
           if (
+            dataCount > 0 &&
             prefetchConcurrency !== undefined &&
             this.backend.collectPrefetchTasks &&
             !this.backend.isCached?.(dataOffset, dataCount)
@@ -589,8 +591,8 @@ export class OmFileReader {
             throwIfAborted(signal);
           }
 
-          // Get the compressed data from the backend
-          const dataBlockPtr = await this._readDataBlock(dataOffset, dataCount, signal);
+          // Empty chunks decode to NaNs without a backend request.
+          const dataBlockPtr = dataCount === 0 ? 0 : await this._readDataBlock(dataOffset, dataCount, signal);
 
           try {
             const success = this.wasm.om_decoder_decode_chunks(
