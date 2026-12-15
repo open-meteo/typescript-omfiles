@@ -771,11 +771,11 @@ export class OmFileReader {
 
   // Clean up resources when done
   dispose(): void {
+    this.resetChildIndex();
     if (this.variableDataPtr !== null) {
       if (this.readers.count === 0) this.wasm._free(this.variableDataPtr);
       else this.readers = { count: 0 };
       this.variableDataPtr = null;
-      this.resetChildIndex();
     }
     this.variable = null;
     this.metadataCache.clear();

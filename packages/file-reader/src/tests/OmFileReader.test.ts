@@ -274,7 +274,7 @@ describe("OmFileReader hierarchical file navigation", () => {
     reader.dispose();
     await expect(pending).rejects.toThrow("Reader changed");
     await expect(cached).rejects.toThrow("Reader changed");
-    await reader.initialize();
+    reader = await OmFileReader.create(backend);
     expect(await reader.getChildByName("missing")).toBeNull();
   });
 
