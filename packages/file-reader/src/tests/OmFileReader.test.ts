@@ -242,11 +242,16 @@ describe("OmFileReader hierarchical file navigation", () => {
     const group = (await reader.getChildByName("all_types"))!;
     const reads = vi.spyOn(backend, "getBytes");
     try {
-      const [a, b] = await Promise.all([group.getChildByName("int8_scalar"), group.getChildByName("uint8_scalar")]);
-      expect(a?.getName()).toBe("int8_scalar");
-      expect(b?.getName()).toBe("uint8_scalar");
+      const [a, b, c] = await Promise.all([
+        group.getChildByName("int8_scalar"),
+        group.getChildByName("uint8_scalar"),
+        group.getChildByName("int8_scalar"),
+      ]);
       a?.dispose();
+      expect(c?.readScalar(OmDataType.Int8)).toBe(-8);
+      expect(b?.getName()).toBe("uint8_scalar");
       b?.dispose();
+      c?.dispose();
       expect(await group.getChildByName("missing")).toBeNull();
       expect(await group.getChildByName("another miss")).toBeNull();
       expect(reads).toHaveBeenCalledTimes(group.numberOfChildren());
@@ -254,6 +259,7 @@ describe("OmFileReader hierarchical file navigation", () => {
         group.getChildByName("int8_scalar"),
         group.getChildByName("int8_scalar"),
       ]);
+      expect(reads).toHaveBeenCalledTimes(group.numberOfChildren() + 1);
       first?.dispose();
       expect(second?.readScalar(OmDataType.Int8)).toBe(-8);
       second?.dispose();
@@ -264,7 +270,8 @@ describe("OmFileReader hierarchical file navigation", () => {
 
   it("retries failed scans and discards pending metadata after disposal", async () => {
     const reads = vi.spyOn(backend, "getBytes").mockRejectedValueOnce(new Error("read failed"));
-    await expect(reader.getChildByName("child_0")).rejects.toThrow("read failed");
+    const failed = [reader.getChildByName("child_0"), reader.getChildByName("child_0")];
+    await Promise.all(failed.map((lookup) => expect(lookup).rejects.toThrow("read failed")));
     const child = await reader.getChildByName("child_0");
     expect(child?.getName()).toBe("child_0");
     child?.dispose();

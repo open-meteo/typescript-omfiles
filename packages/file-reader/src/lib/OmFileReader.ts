@@ -28,6 +28,10 @@ const arrayTypes = {
   [OmDataType.DoubleArray]: Float64Array,
 };
 
+interface ChildLocation extends OffsetSize {
+  pending?: Promise<Uint8Array>;
+}
+
 export class OmFileReader {
   private backend: OmFileReaderBackend;
   private wasm: WasmModule;
@@ -36,9 +40,9 @@ export class OmFileReader {
   private variable: number | null;
   private variableDataPtr: number | null;
   private children?: {
-    byName: Map<string, OffsetSize>;
+    byName: Map<string, ChildLocation>;
     next: number;
-    pending?: Promise<OmFileReader>;
+    scanning?: ChildLocation;
   };
 
   constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
@@ -177,52 +181,54 @@ export class OmFileReader {
     return metadata ? this.initChildFromOffsetSize(metadata) : null;
   }
 
-  /** Scan each direct child once. Cache locations, never disposable readers. */
+  /** Look up a direct child. Concurrent callers share bytes, each owning its own reader. */
   async getChildByName(name: string): Promise<OmFileReader | null> {
     const count = this.numberOfChildren();
     if (!count) return null;
-    const children = (this.children ??= { next: 0, byName: new Map<string, OffsetSize>() });
+    const children = (this.children ??= { next: 0, byName: new Map<string, ChildLocation>() });
     while (children === this.children) {
-      const cached = children.byName.get(name);
-      if (cached) {
-        const child = await this.initChildFromOffsetSize(cached);
-        if (children === this.children) return child;
-        child.dispose();
-        break;
+      let location = children.byName.get(name) ?? children.scanning;
+      const scan = !location;
+      if (!location) {
+        if (children.next === count) return null;
+        location = this._getChildMetadata(children.next) ?? undefined;
+        if (!location) throw new Error("Invalid child metadata");
+        children.scanning = location;
       }
-      if (children.next === count) return null;
 
-      // Only the caller starting a fetch indexes it and owns the resulting reader.
-      if (children.pending) {
-        await children.pending;
-        continue;
-      }
-      const location = this._getChildMetadata(children.next);
-      if (!location) throw new Error("Invalid child metadata");
-      children.pending = this.initChildFromOffsetSize(location);
-      let child: OmFileReader | undefined;
+      const pending = location.pending;
+      let candidate: OmFileReader | undefined;
       try {
-        child = await children.pending;
+        const bytes = await (location.pending ??= this.fetchBlock(location.offset, location.size));
         if (children !== this.children) break;
-        const found = child.getName();
-        if (found && !children.byName.has(found)) children.byName.set(found, location);
-        children.next++;
-        if (found === name) {
-          const match = child;
-          child = undefined;
+
+        // The caller that started the scan indexes the child before waiters resume.
+        if (scan) {
+          candidate = this.childFromBytes(bytes, location.size);
+          const found = candidate.getName();
+          if (found && !children.byName.has(found)) children.byName.set(found, location);
+          children.next++;
+        }
+        if (children.byName.get(name) === location) {
+          const match = candidate ?? this.childFromBytes(bytes, location.size);
+          candidate = undefined;
           return match;
         }
       } finally {
-        children.pending = undefined;
-        child?.dispose();
+        if (!pending) location.pending = undefined;
+        if (scan) children.scanning = undefined;
+        candidate?.dispose();
       }
     }
     throw new Error("Reader changed during child lookup");
   }
 
-  async initChildFromOffsetSize(offsetSize: OffsetSize): Promise<OmFileReader> {
-    const childDataPtr = await this._readDataBlock(offsetSize.offset, offsetSize.size);
+  async initChildFromOffsetSize({ offset, size }: OffsetSize): Promise<OmFileReader> {
+    return this.childFromBytes(await this.fetchBlock(offset, size), size);
+  }
 
+  private childFromBytes(bytes: Uint8Array, size: number): OmFileReader {
+    const childDataPtr = this.copyBlock(bytes, size);
     try {
       const childReader = new OmFileReader(this.backend, this.wasm);
       const variable = this.wasm.om_variable_init(childDataPtr);
@@ -741,7 +747,7 @@ export class OmFileReader {
     return ptr;
   }
 
-  private async _readDataBlock(offset: number, size: number, signal?: AbortSignal): Promise<number> {
+  private fetchBlock(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -751,8 +757,16 @@ export class OmFileReader {
     ) {
       throw new RangeError("Invalid file range");
     }
-    const data = await this.backend.getBytes(offset, size, signal);
+    return this.backend.getBytes(offset, size, signal);
+  }
+
+  private async _readDataBlock(offset: number, size: number, signal?: AbortSignal): Promise<number> {
+    const data = await this.fetchBlock(offset, size, signal);
     throwIfAborted(signal);
+    return this.copyBlock(data, size);
+  }
+
+  private copyBlock(data: Uint8Array, size: number): number {
     if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
     const ptr = this.allocate(data.length);
     try {
