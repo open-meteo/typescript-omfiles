@@ -429,7 +429,13 @@ export class OmFileReader {
     return output;
   }
 
-  /** Write only the selected prefix of the supplied view. */
+  /**
+   * Reads the selected ranges into an existing typed array.
+   *
+   * `output` must match the requested `type` and have room for all selected values.
+   * Writing starts at index 0 of the supplied view and leaves any remaining
+   * elements unchanged.
+   */
   async readInto<T extends keyof OmDataTypeToTypedArray>(options: OmFileReadIntoOptions<T>): Promise<void> {
     const { type, output } = options;
     const count = this.validateSelection(options, type);
