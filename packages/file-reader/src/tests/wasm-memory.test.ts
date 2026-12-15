@@ -140,14 +140,13 @@ describe("WASM memory", () => {
     expect(tracked.live.size).toBe(0);
   });
 
-  it("defers disposal until the last pending read finishes", async () => {
+  it("keeps pending reads independent of reloading and disposal", async () => {
     const backend = new FileBackendNode(fixture);
     const tracked = trackAllocations(wasm);
     const reader = new OmFileReader(backend, tracked.wasm);
     const gate = Promise.withResolvers<void>();
     try {
       await reader.initialize();
-      const [metadata] = tracked.live;
       const original = backend.getBytes.bind(backend);
       backend.getBytes = async (offset, size) => {
         backend.getBytes = original;
@@ -160,12 +159,13 @@ describe("WASM memory", () => {
       await reader.initialize();
       reader.dispose();
       await expect(second).resolves.toEqual(expected);
-      expect(tracked.live.has(metadata)).toBe(true);
-      await expect(reader.initialize()).rejects.toThrow("disposed");
+
       await expect(reader.read(options)).rejects.toThrow("not initialized");
+      await reader.initialize();
+      expect(reader.getName()).toBe("data");
       gate.resolve();
       await expect(pending).resolves.toEqual(expected);
-      expect(tracked.live.size).toBe(0);
+      expect(tracked.live.size).toBe(1);
     } finally {
       gate.resolve();
       reader.dispose();
@@ -173,11 +173,12 @@ describe("WASM memory", () => {
     }
   });
 
-  it("releases intermediate path components", async () => {
+  it("releases replaced metadata and intermediate path components", async () => {
     const backend = new FileBackendNode(path.join(__dirname, "../../test-data/hierarchical.om"));
     const tracked = trackAllocations(wasm);
     const reader = new OmFileReader(backend, tracked.wasm);
     try {
+      await reader.initialize();
       await reader.initialize();
       expect(tracked.live.size).toBe(1);
       const scalar = await reader.findByPath("all_types/int8_scalar");
@@ -196,39 +197,21 @@ describe("WASM memory", () => {
     expect(tracked.live.size).toBe(0);
   });
 
-  it("shares initialization and reuses the loaded metadata", async () => {
+  it("keeps the previous variable when replacement metadata is invalid", async () => {
     const backend = new FileBackendNode(fixture);
     const tracked = trackAllocations(wasm);
     const reader = new OmFileReader(backend, tracked.wasm);
     try {
-      const first = reader.initialize();
-      expect(reader.initialize()).toBe(first);
-      await first;
-      const calls = tracked.calls();
-      backend.getBytes = () => Promise.reject(new Error("Unexpected reload"));
-      expect(await reader.initialize()).toBe(reader);
-      expect(tracked.calls()).toBe(calls);
+      await reader.initialize();
+      backend.getBytes = (_offset, size) => Promise.resolve(new Uint8Array(size));
+      await expect(reader.initialize()).rejects.toThrow("Not a valid OM file");
       expect(reader.getName()).toBe("data");
+      expect(tracked.live.size).toBe(1);
     } finally {
       reader.dispose();
       await backend.close();
     }
     expect(tracked.live.size).toBe(0);
-  });
-
-  it("does not reopen a reader disposed during initialization", async () => {
-    const backend = new FileBackendNode(fixture);
-    const tracked = trackAllocations(wasm);
-    const reader = new OmFileReader(backend, tracked.wasm);
-    try {
-      const pending = reader.initialize();
-      reader.dispose();
-      await expect(pending).rejects.toThrow("disposed");
-      await expect(reader.initialize()).rejects.toThrow("disposed");
-      expect(tracked.live.size).toBe(0);
-    } finally {
-      await backend.close();
-    }
   });
 
   it("rejects incomplete metadata and payloads without leaking or modifying output", async () => {
