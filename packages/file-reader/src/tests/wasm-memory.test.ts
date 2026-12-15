@@ -48,8 +48,10 @@ describe("WASM memory", () => {
     try {
       await reader.initialize();
       const oldHeap = wasm.HEAPU8;
-      // The decoder allocates a WASM output buffer matching this JS buffer.
-      const output = new Float32Array(oldHeap.byteLength / 4);
+      const large = wasm._malloc(oldHeap.byteLength);
+      expect(large).toBeGreaterThan(0);
+      wasm._free(large);
+      const output = new Float32Array(25);
       await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });
       expect(wasm.HEAPU8.buffer).not.toBe(oldHeap.buffer);
       expect(wasm.HEAPU8.byteLength).toBeGreaterThan(16 * 1024 * 1024);
@@ -61,6 +63,151 @@ describe("WASM memory", () => {
       reader.dispose();
       await backend.close();
     }
+  });
+
+  it("rejects invalid selections and cancellation before allocating or requesting input", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      const calls = tracked.calls();
+      const type = OmDataType.FloatArray;
+      const output = new Float32Array(25);
+      for (const end of [0, 0.5, NaN, Infinity, 2 ** 53]) {
+        const options = { type: OmDataType.FloatArray as const, ranges: [{ start: 0, end }, ranges[1]], output };
+        await expect(reader.read(options)).rejects.toThrow("Invalid range");
+        await expect(reader.readInto(options)).rejects.toThrow("Invalid range");
+        await expect(reader.readPrefetch(options)).rejects.toThrow("Invalid range");
+      }
+      await expect(reader.read({ type, ranges: [] })).rejects.toThrow("Mismatched dimensions");
+      await expect(reader.read({ type, ranges: [], signal: AbortSignal.abort() })).rejects.toThrow(/aborted/i);
+      await expect(reader.readInto({ type, ranges, output: output.subarray(1) })).rejects.toThrow("too small");
+      expect(tracked.calls()).toBe(calls);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("only allocates and writes the selected prefix of an oversized view", async () => {
+    const backend = new FileBackendNode(fixture);
+    const reader = new OmFileReader(backend, wasm);
+    try {
+      await reader.initialize();
+      const heap = wasm.HEAPU8;
+      const narrow = new Uint8Array(25) as unknown as Float32Array;
+      await expect(reader.readInto({ type: OmDataType.FloatArray, ranges, output: narrow })).rejects.toThrow(
+        "4 bytes per element"
+      );
+      const storage = new Float32Array(heap.byteLength / 4 + 2).fill(-1);
+      const output = storage.subarray(1, -1);
+      await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });
+      expect(wasm.HEAPU8.buffer).toBe(heap.buffer);
+      expect(storage[0]).toBe(-1);
+      expect(output.slice(0, 25)).toEqual(expected);
+      expect(storage.subarray(26).every((v) => v === -1)).toBe(true);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("closes the operation on interrupted input and leaves the destination intact", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      const output = new Float32Array(25).fill(-1);
+      const read = { type: OmDataType.FloatArray, ranges, output, prefetch: false } as const;
+      const original = backend.getBytes.bind(backend);
+      const controller = new AbortController();
+      backend.getBytes = async (offset, size) => {
+        controller.abort();
+        return original(offset, size);
+      };
+      await expect(reader.readInto({ ...read, signal: controller.signal })).rejects.toThrow(/aborted/i);
+      expect(output.every((v) => v === -1)).toBe(true);
+      expect(tracked.live.size).toBe(1);
+      backend.getBytes = original;
+      await reader.readInto(read);
+      expect(output).toEqual(expected);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("releases replaced metadata and intermediate path components", async () => {
+    const backend = new FileBackendNode(path.join(__dirname, "../../test-data/hierarchical.om"));
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      await reader.initialize();
+      expect(tracked.live.size).toBe(1);
+      const scalar = await reader.findByPath("all_types/int8_scalar");
+      try {
+        expect(scalar?.readScalar(OmDataType.Int8)).toBe(-8);
+        expect(tracked.live.size).toBe(2);
+      } finally {
+        scalar?.dispose();
+      }
+      expect(await reader.findByPath("all_types/missing")).toBeNull();
+      expect(tracked.live.size).toBe(1);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("keeps the previous variable when replacement metadata is invalid", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    try {
+      await reader.initialize();
+      backend.getBytes = (_offset, size) => Promise.resolve(new Uint8Array(size));
+      await expect(reader.initialize()).rejects.toThrow("Not a valid OM file");
+      expect(reader.getName()).toBe("data");
+      expect(tracked.live.size).toBe(1);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("rejects incomplete metadata and payloads without leaking or modifying output", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = new OmFileReader(backend, tracked.wasm);
+    const original = backend.getBytes.bind(backend);
+    const output = new Float32Array(25).fill(-1);
+    try {
+      backend.getBytes = async (offset, size) => (await original(offset, size)).subarray(1);
+      await expect(reader.initialize()).rejects.toThrow("incomplete file range");
+      expect(tracked.live.size).toBe(0);
+      backend.getBytes = original;
+      await reader.initialize();
+      let reads = 0;
+      backend.getBytes = async (offset, size) => {
+        const data = await original(offset, size);
+        return ++reads === 2 ? data.subarray(1) : data;
+      };
+      await expect(reader.readInto({ type: OmDataType.FloatArray, ranges, output })).rejects.toThrow(
+        "incomplete file range"
+      );
+      expect(output.every((value) => value === -1)).toBe(true);
+      expect(tracked.live.size).toBe(1);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
   });
 
   const operations = [
