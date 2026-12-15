@@ -1,10 +1,12 @@
-import { describe, beforeAll, afterEach, it, expect, beforeEach } from "vitest";
+import { vi, describe, beforeAll, afterEach, it, expect, beforeEach } from "vitest";
 import { initWasm, WasmModule } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
 import { runInNewContext } from "node:vm";
 import { CompressionType, OmDataType, Range, TypedArray } from "../lib/types";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
+import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
+import { LruBlockCache } from "../lib/BlockCache";
 import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
 
 describe("OmFileReader", () => {
@@ -26,6 +28,41 @@ describe("OmFileReader", () => {
   afterEach(async () => {
     reader.dispose();
     await backend.close();
+  });
+
+  it("prefetches cold payloads once and skips the extra traversal on warm reads", async () => {
+    const cache = new LruBlockCache(16);
+    const cached = BlockCacheBackend.withBigIntKeys(backend, cache, 0n);
+    reader = await OmFileReader.create(cached);
+    const collect = vi.spyOn(cached, "collectPrefetchTasks");
+    const prefetch = vi.spyOn(cache, "prefetch");
+    const fetch = vi.spyOn(backend, "getBytes");
+    const options = {
+      type: OmDataType.FloatArray as const,
+      ranges: [
+        { start: 0, end: 5 },
+        { start: 0, end: 5 },
+      ],
+      ioSizeMax: 1n,
+      ioSizeMerge: 0n,
+    };
+    const expected = Float32Array.from({ length: 25 }, (_, i) => i);
+    expect(await reader.read(options)).toEqual(expected);
+    expect(collect).toHaveBeenCalled();
+    expect(prefetch).toHaveBeenCalled();
+    expect(new Set(prefetch.mock.calls.map(([key]) => key)).size).toBe(prefetch.mock.calls.length);
+
+    fetch.mockClear();
+    collect.mockClear();
+    expect(await reader.read(options)).toEqual(expected);
+    expect(collect).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+
+    cache.clear();
+    expect(await reader.read({ ...options, prefetch: false })).toEqual(expected);
+    expect(collect).not.toHaveBeenCalled();
+    await reader.readPrefetch(options);
+    expect(collect).toHaveBeenCalled();
   });
 
   it("should successfully initialize a reader", async () => {
@@ -199,6 +236,53 @@ describe("OmFileReader hierarchical file navigation", () => {
   afterEach(async () => {
     reader.dispose();
     await backend.close();
+  });
+
+  it("indexes each child once across concurrent and unsuccessful lookups", async () => {
+    const group = (await reader.getChildByName("all_types"))!;
+    const reads = vi.spyOn(backend, "getBytes");
+    try {
+      const [a, b, c] = await Promise.all([
+        group.getChildByName("int8_scalar"),
+        group.getChildByName("uint8_scalar"),
+        group.getChildByName("int8_scalar"),
+      ]);
+      a?.dispose();
+      expect(c?.readScalar(OmDataType.Int8)).toBe(-8);
+      expect(b?.getName()).toBe("uint8_scalar");
+      b?.dispose();
+      c?.dispose();
+      expect(await group.getChildByName("missing")).toBeNull();
+      expect(await group.getChildByName("another miss")).toBeNull();
+      expect(reads).toHaveBeenCalledTimes(group.numberOfChildren());
+      const [first, second] = await Promise.all([
+        group.getChildByName("int8_scalar"),
+        group.getChildByName("int8_scalar"),
+      ]);
+      expect(reads).toHaveBeenCalledTimes(group.numberOfChildren() + 1);
+      first?.dispose();
+      expect(second?.readScalar(OmDataType.Int8)).toBe(-8);
+      second?.dispose();
+    } finally {
+      group.dispose();
+    }
+  });
+
+  it("retries failed scans and discards pending metadata after disposal", async () => {
+    const reads = vi.spyOn(backend, "getBytes").mockRejectedValueOnce(new Error("read failed"));
+    const failed = [reader.getChildByName("child_0"), reader.getChildByName("child_0")];
+    await Promise.all(failed.map((lookup) => expect(lookup).rejects.toThrow("read failed")));
+    const child = await reader.getChildByName("child_0");
+    expect(child?.getName()).toBe("child_0");
+    child?.dispose();
+    expect(reads).toHaveBeenCalledTimes(2);
+    const pending = reader.getChildByName("missing");
+    const cached = reader.getChildByName("child_0").then((child) => child?.dispose());
+    reader.dispose();
+    await expect(pending).rejects.toThrow("Reader changed");
+    await expect(cached).rejects.toThrow("Reader changed");
+    await reader.initialize();
+    expect(await reader.getChildByName("missing")).toBeNull();
   });
 
   it("should find nodes by path", async () => {

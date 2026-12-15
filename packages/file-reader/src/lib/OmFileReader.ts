@@ -28,6 +28,10 @@ const arrayTypes = {
   [OmDataType.DoubleArray]: Float64Array,
 };
 
+interface ChildLocation extends OffsetSize {
+  pending?: Promise<Uint8Array>;
+}
+
 export class OmFileReader {
   private backend: OmFileReaderBackend;
   private wasm: WasmModule;
@@ -35,14 +39,17 @@ export class OmFileReader {
   private readers = { count: 0 };
   private variable: number | null;
   private variableDataPtr: number | null;
-  private metadataCache: Map<string, OffsetSize | null>;
+  private children?: {
+    byName: Map<string, ChildLocation>;
+    next: number;
+    scanning?: ChildLocation;
+  };
 
   constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
     this.backend = backend;
     this.wasm = wasm ?? getWasmModule();
     this.variable = null;
     this.variableDataPtr = null;
-    this.metadataCache = new Map();
   }
 
   /**
@@ -174,48 +181,54 @@ export class OmFileReader {
     return metadata ? this.initChildFromOffsetSize(metadata) : null;
   }
 
-  /**
-   * Searches direct children by name. Does not search recursively.
-   */
+  /** Look up a direct child. Concurrent callers share bytes, each owning its own reader. */
   async getChildByName(name: string): Promise<OmFileReader | null> {
-    // Check cache first
-    const cachedMetadata = this.metadataCache.get(name);
-    if (cachedMetadata === null) {
-      return null;
-    }
-    if (cachedMetadata) {
-      return await this.initChildFromOffsetSize(cachedMetadata);
-    }
+    const count = this.numberOfChildren();
+    if (!count) return null;
+    const children = (this.children ??= { next: 0, byName: new Map<string, ChildLocation>() });
+    while (children === this.children) {
+      let location = children.byName.get(name) ?? children.scanning;
+      const scan = !location;
+      if (!location) {
+        if (children.next === count) return null;
+        location = this._getChildMetadata(children.next) ?? undefined;
+        if (!location) throw new Error("Invalid child metadata");
+        children.scanning = location;
+      }
 
-    // Search through children and cache metadata
-    const numChildren = this.numberOfChildren();
-    for (let i = 0; i < numChildren; i++) {
-      const metadata = this._getChildMetadata(i);
-      if (metadata) {
-        const child = await this.initChildFromOffsetSize(metadata);
-        let keepChild = false;
-        try {
-          const childName = child.getName();
-          if (childName) {
-            this.metadataCache.set(childName, metadata);
-            if (childName === name) {
-              keepChild = true;
-              return child;
-            }
-          }
-        } finally {
-          if (!keepChild) child.dispose();
+      const pending = location.pending;
+      let candidate: OmFileReader | undefined;
+      try {
+        const bytes = await (location.pending ??= this.fetchBlock(location.offset, location.size));
+        if (children !== this.children) break;
+
+        // The caller that started the scan indexes the child before waiters resume.
+        if (scan) {
+          candidate = this.childFromBytes(bytes, location.size);
+          const found = candidate.getName();
+          if (found && !children.byName.has(found)) children.byName.set(found, location);
+          children.next++;
         }
+        if (children.byName.get(name) === location) {
+          const match = candidate ?? this.childFromBytes(bytes, location.size);
+          candidate = undefined;
+          return match;
+        }
+      } finally {
+        if (!pending) location.pending = undefined;
+        if (scan) children.scanning = undefined;
+        candidate?.dispose();
       }
     }
-    // also remember invalid names
-    this.metadataCache.set(name, null);
-    return null;
+    throw new Error("Reader changed during child lookup");
   }
 
-  async initChildFromOffsetSize(offsetSize: OffsetSize): Promise<OmFileReader> {
-    const childDataPtr = await this._readDataBlock(offsetSize.offset, offsetSize.size);
+  async initChildFromOffsetSize({ offset, size }: OffsetSize): Promise<OmFileReader> {
+    return this.childFromBytes(await this.fetchBlock(offset, size), size);
+  }
 
+  private childFromBytes(bytes: Uint8Array, size: number): OmFileReader {
+    const childDataPtr = this.copyBlock(bytes, size);
     try {
       const childReader = new OmFileReader(this.backend, this.wasm);
       const variable = this.wasm.om_variable_init(childDataPtr);
@@ -466,10 +479,7 @@ export class OmFileReader {
       ioSizeMax,
       ioSizeMerge,
       async (decoderPtr) => {
-        if (prefetch) {
-          await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
-        }
-        await this.decode(decoderPtr, output, signal);
+        await this.decode(decoderPtr, output, signal, prefetch ? prefetchConcurrency : undefined);
       },
       signal
     );
@@ -526,6 +536,7 @@ export class OmFileReader {
     if (!this.backend.collectPrefetchTasks) return;
 
     const allTasks: (() => Promise<void>)[] = [];
+    const seen = new Set<number>();
 
     await this._iterateDataBlocks(
       decoderPtr,
@@ -533,8 +544,8 @@ export class OmFileReader {
         const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
         const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
 
-        const tasks = await this.backend.collectPrefetchTasks!(dataOffset, dataCount, signal);
-        allTasks.push(...tasks);
+        const tasks = await this.backend.collectPrefetchTasks!(dataOffset, dataCount, signal, seen);
+        for (const task of tasks) allTasks.push(task);
       },
       signal
     );
@@ -544,7 +555,12 @@ export class OmFileReader {
     }
   }
 
-  private async decode(decoderPtr: number, outputArray: TypedArray, signal?: AbortSignal): Promise<void> {
+  private async decode(
+    decoderPtr: number,
+    outputArray: TypedArray,
+    signal?: AbortSignal,
+    prefetchConcurrency?: number
+  ): Promise<void> {
     const outputPtr = this.allocate(outputArray.byteLength);
     let chunkBufferPtr = 0;
     let errorPtr = 0;
@@ -560,6 +576,18 @@ export class OmFileReader {
           const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
           const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
           const chunkIndexPtr = dataReadPtr + 32; // offset(8), count(8), indexRange(16)
+
+          // Index reads already go through the cache. Start a separate prefetch
+          // traversal only when the first missing payload needs parallel I/O.
+          if (
+            prefetchConcurrency !== undefined &&
+            this.backend.collectPrefetchTasks &&
+            !this.backend.isCached?.(dataOffset, dataCount)
+          ) {
+            await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
+            prefetchConcurrency = undefined;
+            throwIfAborted(signal);
+          }
 
           // Get the compressed data from the backend
           const dataBlockPtr = await this._readDataBlock(dataOffset, dataCount, signal);
@@ -719,7 +747,7 @@ export class OmFileReader {
     return ptr;
   }
 
-  private async _readDataBlock(offset: number, size: number, signal?: AbortSignal): Promise<number> {
+  private fetchBlock(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -729,8 +757,16 @@ export class OmFileReader {
     ) {
       throw new RangeError("Invalid file range");
     }
-    const data = await this.backend.getBytes(offset, size, signal);
+    return this.backend.getBytes(offset, size, signal);
+  }
+
+  private async _readDataBlock(offset: number, size: number, signal?: AbortSignal): Promise<number> {
+    const data = await this.fetchBlock(offset, size, signal);
     throwIfAborted(signal);
+    return this.copyBlock(data, size);
+  }
+
+  private copyBlock(data: Uint8Array, size: number): number {
     if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
     const ptr = this.allocate(data.length);
     try {
@@ -744,12 +780,12 @@ export class OmFileReader {
 
   // Clean up resources when done
   dispose(): void {
+    this.children = undefined;
     if (this.variableDataPtr !== null) {
       if (this.readers.count === 0) this.wasm._free(this.variableDataPtr);
       else this.readers = { count: 0 };
       this.variableDataPtr = null;
     }
     this.variable = null;
-    this.metadataCache.clear();
   }
 }
