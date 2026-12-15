@@ -176,8 +176,8 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     for (let block = startBlockFromEnd; block <= endBlockFromEnd; block++) {
       if (seen?.has(block)) continue;
       const key = this.getBlockKey(block);
-      seen?.add(block);
       if (this.cache.has?.(key, true)) continue;
+      seen?.add(block);
       const { start: blockStart, end: blockEnd } = this.getBlockRange(block, fileSize);
       tasks.push(async () => {
         await this.cache.prefetch(

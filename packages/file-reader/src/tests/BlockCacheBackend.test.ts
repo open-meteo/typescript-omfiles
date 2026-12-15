@@ -72,6 +72,18 @@ describe("BlockCacheBackend – shared block fetches", () => {
     expect(cached.isCached(0, 16)).toBe(false);
   });
 
+  it("schedules a previously cached block if it was evicted during prefetch planning", async () => {
+    const cached = BlockCacheBackend.withBigIntKeys(new FileBackend(new Uint8Array(64)), new LruBlockCache(16, 2), 0n);
+    const seen = new Set<number>();
+    await cached.getBytes(48, 16);
+    expect(await cached.collectPrefetchTasks(48, 16, undefined, seen)).toHaveLength(0);
+
+    await cached.getBytes(0, 32);
+    const tasks = await cached.collectPrefetchTasks(32, 32, undefined, seen);
+    await Promise.all(tasks.map((task) => task()));
+    expect(cached.isCached(32, 32)).toBe(true);
+  });
+
   it("deduplicates concurrent reads of the same block", async () => {
     const { backend, cached } = makeBackend();
 
