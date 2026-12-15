@@ -140,6 +140,39 @@ describe("WASM memory", () => {
     expect(tracked.live.size).toBe(0);
   });
 
+  it.each(["initialize", "dispose"] as const)(
+    "keeps metadata alive across %s until the last read finishes",
+    async (action) => {
+      const backend = new FileBackendNode(fixture);
+      const tracked = trackAllocations(wasm);
+      const reader = new OmFileReader(backend, tracked.wasm);
+      try {
+        await reader.initialize();
+        const [metadata] = tracked.live;
+        const original = backend.getBytes.bind(backend);
+        const gate = Promise.withResolvers<void>();
+        backend.getBytes = async (offset, size) => {
+          backend.getBytes = original;
+          await gate.promise;
+          return original(offset, size);
+        };
+        const options = { type: OmDataType.FloatArray, ranges, prefetch: false } as const;
+        const pending = reader.read(options);
+        const second = reader.read(options);
+        await reader[action]();
+        await expect(second).resolves.toEqual(expected);
+        expect(tracked.live.has(metadata)).toBe(true);
+        gate.resolve();
+        await expect(pending).resolves.toEqual(expected);
+        expect(tracked.live.has(metadata)).toBe(false);
+      } finally {
+        reader.dispose();
+        await backend.close();
+      }
+      expect(tracked.live.size).toBe(0);
+    }
+  );
+
   it("releases replaced metadata and intermediate path components", async () => {
     const backend = new FileBackendNode(path.join(__dirname, "../../test-data/hierarchical.om"));
     const tracked = trackAllocations(wasm);

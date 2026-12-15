@@ -28,6 +28,8 @@ const arrayTypes = {
 export class OmFileReader {
   private backend: OmFileReaderBackend;
   private wasm: WasmModule;
+  // Decoders borrow dimensions and chunk sizes from the current metadata across awaits.
+  private decoders = { active: 0, retiredPtr: 0 };
   private variable: number | null;
   private variableDataPtr: number | null;
   private metadataCache: Map<string, OffsetSize | null>;
@@ -617,6 +619,8 @@ export class OmFileReader {
       }
 
       const decoderPtr = this.allocate(this.wasm.sizeof_decoder);
+      const decoders = this.decoders;
+      decoders.active++;
       try {
         const error = this.wasm.om_decoder_init(
           decoderPtr,
@@ -634,10 +638,11 @@ export class OmFileReader {
           throw new Error(`Decoder initialization failed: error code ${error}`);
         }
 
-        // Run the specific work (decode or prefetch)
         await task(decoderPtr);
       } finally {
         this.wasm._free(decoderPtr);
+        decoders.active--;
+        if (!decoders.active && decoders.retiredPtr) this.wasm._free(decoders.retiredPtr);
       }
     } finally {
       this.wasm._free(readOffsetPtr);
@@ -730,7 +735,12 @@ export class OmFileReader {
   // Clean up resources when done
   dispose(): void {
     if (this.variableDataPtr !== null) {
-      this.wasm._free(this.variableDataPtr);
+      if (this.decoders.active) {
+        this.decoders.retiredPtr = this.variableDataPtr;
+        this.decoders = { active: 0, retiredPtr: 0 };
+      } else {
+        this.wasm._free(this.variableDataPtr);
+      }
       this.variableDataPtr = null;
     }
     this.variable = null;
