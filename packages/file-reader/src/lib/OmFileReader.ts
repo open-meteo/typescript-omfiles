@@ -29,7 +29,9 @@ export class OmFileReader {
   private backend: OmFileReaderBackend;
   private wasm: WasmModule;
   // Decoders borrow dimensions and chunk sizes from the current metadata across awaits.
-  private decoders = { active: 0, retiredPtr: 0 };
+  private activeDecoders = 0;
+  private disposed = false;
+  private initializing?: Promise<OmFileReader>;
   private variable: number | null;
   private variableDataPtr: number | null;
   private metadataCache: Map<string, OffsetSize | null>;
@@ -53,7 +55,17 @@ export class OmFileReader {
     return reader;
   }
 
-  async initialize(): Promise<OmFileReader> {
+  /** Load metadata once. Create a new reader to reload it. */
+  initialize(): Promise<OmFileReader> {
+    if (this.disposed) return Promise.reject(new Error("Reader disposed"));
+    if (this.variable !== null) return Promise.resolve(this);
+    this.initializing ??= this.loadMetadata().finally(() => {
+      this.initializing = undefined;
+    });
+    return this.initializing;
+  }
+
+  private async loadMetadata(): Promise<OmFileReader> {
     const trailerSize = this.wasm.om_trailer_size();
     const fileSize = await this.backend.count();
     if (fileSize < trailerSize) throw new Error("File too small to contain trailer");
@@ -81,13 +93,12 @@ export class OmFileReader {
       ? await this._readDataBlock(root.offset, root.size)
       : await this._readDataBlock(0, this.wasm.om_header_size());
     try {
+      if (this.disposed) throw new Error("Reader disposed");
       if (!root && this.wasm.om_header_type(variableDataPtr) !== this.wasm.OM_HEADER_LEGACY) {
         throw new Error("Not a valid OM file");
       }
       const variable = this.wasm.om_variable_init(variableDataPtr);
       if (!variable) throw new Error("Failed to initialize variable");
-      // Commit a replacement only after the new record is ready.
-      this.dispose();
       this.variable = variable;
       this.variableDataPtr = variableDataPtr;
     } catch (error) {
@@ -619,8 +630,7 @@ export class OmFileReader {
       }
 
       const decoderPtr = this.allocate(this.wasm.sizeof_decoder);
-      const decoders = this.decoders;
-      decoders.active++;
+      this.activeDecoders++;
       try {
         const error = this.wasm.om_decoder_init(
           decoderPtr,
@@ -641,8 +651,8 @@ export class OmFileReader {
         await task(decoderPtr);
       } finally {
         this.wasm._free(decoderPtr);
-        decoders.active--;
-        if (!decoders.active && decoders.retiredPtr) this.wasm._free(decoders.retiredPtr);
+        this.activeDecoders--;
+        if (this.disposed && !this.activeDecoders) this.dispose();
       }
     } finally {
       this.wasm._free(readOffsetPtr);
@@ -732,18 +742,16 @@ export class OmFileReader {
     }
   }
 
-  // Clean up resources when done
+  /** Stop accepting reads immediately. Pending decoders still borrow the metadata. */
   dispose(): void {
     if (this.variableDataPtr !== null) {
-      if (this.decoders.active) {
-        this.decoders.retiredPtr = this.variableDataPtr;
-        this.decoders = { active: 0, retiredPtr: 0 };
-      } else {
+      this.metadataCache.clear();
+      if (!this.activeDecoders) {
         this.wasm._free(this.variableDataPtr);
+        this.variableDataPtr = null;
       }
-      this.variableDataPtr = null;
     }
     this.variable = null;
-    this.metadataCache.clear();
+    this.disposed = true;
   }
 }
