@@ -2,6 +2,7 @@ import { describe, beforeAll, afterEach, it, expect, beforeEach } from "vitest";
 import { initWasm, WasmModule } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
+import { runInNewContext } from "node:vm";
 import { CompressionType, OmDataType, Range, TypedArray } from "../lib/types";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
 import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
@@ -31,11 +32,15 @@ describe("OmFileReader", () => {
     await expect(reader.initialize()).resolves.not.toThrow();
   });
 
-  it("should fail to initialize reader with invalid data", async () => {
-    const invalidBackend = new FileBackendNode(new ArrayBuffer(10)); // Too small to be valid
-    const invalidReader = new OmFileReader(invalidBackend, wasm);
-
-    await expect(invalidReader.initialize()).rejects.toThrow();
+  it("rejects invalid metadata and preserves the previous variable on a failed reload", async () => {
+    const count = backend.count.bind(backend);
+    backend.count = () => Promise.resolve(10);
+    await expect(reader.initialize()).rejects.toThrow();
+    backend.count = count;
+    await reader.initialize();
+    backend.getBytes = (_offset, size) => Promise.resolve(new Uint8Array(size));
+    await expect(reader.initialize()).rejects.toThrow();
+    expect(reader.getName()).toBe("data");
   });
 
   // Test getting name - this exercises the string handling
@@ -106,35 +111,33 @@ describe("OmFileReader", () => {
     expect(numChildren).toBe(0);
   });
 
-  it("should successfully read data", async () => {
+  const selection = {
+    type: OmDataType.FloatArray as const,
+    ranges: [
+      { start: 0, end: 2 },
+      { start: 0, end: 2 },
+    ],
+  };
+
+  it("reads the selected values into a new typed array", async () => {
     await reader.initialize();
-
-    const dimReadRange: Range[] = [
-      { start: 0, end: 2 },
-      { start: 0, end: 2 },
-    ];
-
-    const output = await reader.read({ type: OmDataType.FloatArray, ranges: dimReadRange });
-    expect(output).toBeInstanceOf(Float32Array);
-
-    console.log("Output data:", output);
-
-    expect(output).toStrictEqual(new Float32Array([0, 1, 5, 6]));
+    expect(await reader.read(selection)).toStrictEqual(new Float32Array([0, 1, 5, 6]));
   });
 
-  it("should successfully readInto data", async () => {
+  it("writes only the selected values into an oversized view", async () => {
     await reader.initialize();
+    const storage = new Float32Array(8).fill(-1);
+    await reader.readInto({ ...selection, output: storage.subarray(1, 7) });
+    expect(Array.from(storage)).toEqual([-1, 0, 1, 5, 6, -1, -1, -1]);
+  });
 
-    const outputSize = 4;
-    const output = new Float32Array(outputSize);
-    const dimReadRange: Range[] = [
-      { start: 0, end: 2 },
-      { start: 0, end: 2 },
-    ];
-
-    await expect(reader.readInto({ type: OmDataType.FloatArray, output, ranges: dimReadRange })).resolves.not.toThrow();
-
-    expect(output).toStrictEqual(new Float32Array([0, 1, 5, 6]));
+  it("checks the output array kind across realms", async () => {
+    await reader.initialize();
+    const wrong = new Int32Array(4) as unknown as Float32Array;
+    await expect(reader.readInto({ ...selection, output: wrong })).rejects.toThrow(TypeError);
+    const output = runInNewContext("new Float32Array(4)") as Float32Array;
+    await reader.readInto({ ...selection, output });
+    expect(Array.from(output)).toEqual([0, 1, 5, 6]);
   });
 
   it("should fail with invalid dimensions", async () => {
@@ -150,16 +153,15 @@ describe("OmFileReader", () => {
     await expect(reader.readInto({ type: OmDataType.FloatArray, output, ranges: dimReadRange })).rejects.toThrow();
   });
 
-  it("should handle out-of-bounds reads", async () => {
+  it("rejects empty, fractional, non-finite and out-of-bounds ranges", async () => {
     await reader.initialize();
-
-    const output = new Float32Array(10000);
-    const dimReadRange: Range[] = [
-      { start: 0, end: 100 },
-      { start: 0, end: 100 },
-    ]; // This exceeds the dimensions of the test file
-
-    await expect(reader.readInto({ type: OmDataType.FloatArray, output, ranges: dimReadRange })).rejects.toThrow();
+    for (const end of [0, 0.5, NaN, Infinity, 6]) {
+      const ranges = [
+        { start: 0, end },
+        { start: 0, end: 1 },
+      ];
+      await expect(reader.read({ type: OmDataType.FloatArray, ranges })).rejects.toThrow(RangeError);
+    }
   });
 
   it("should properly clean up resources", async () => {
@@ -173,6 +175,8 @@ describe("OmFileReader", () => {
     ];
 
     await expect(reader.read({ type: OmDataType.FloatArray, ranges: dimReadRange })).rejects.toThrow();
+    await reader.initialize();
+    expect(reader.getName()).toBe("data");
   });
 });
 

@@ -11,39 +11,6 @@ import { runLimited } from "../lib/utils";
 const flushMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 // ---------------------------------------------------------------------------
-// A backend wrapper that counts getBytes calls and aborts a controller after
-// a configurable number of calls.  This lets us test mid-read cancellation.
-// ---------------------------------------------------------------------------
-class AbortAfterNBackend implements OmFileReaderBackend {
-  private readonly inner: OmFileReaderBackend;
-  private readonly controller: AbortController;
-  private readonly abortAfter: number;
-  public getBytesCallCount = 0;
-
-  constructor(inner: OmFileReaderBackend, controller: AbortController, abortAfter: number) {
-    this.inner = inner;
-    this.controller = controller;
-    this.abortAfter = abortAfter;
-  }
-
-  async getBytes(offset: number, size: number, _signal?: AbortSignal): Promise<Uint8Array> {
-    this.getBytesCallCount++;
-    if (this.getBytesCallCount >= this.abortAfter) {
-      this.controller.abort();
-    }
-    return this.inner.getBytes(offset, size);
-  }
-
-  count(signal?: AbortSignal): Promise<number> {
-    return this.inner.count(signal);
-  }
-
-  close(): Promise<void> {
-    return this.inner.close();
-  }
-}
-
-// ---------------------------------------------------------------------------
 // A backend wrapper that adds a 1-tick async delay to every getBytes call so
 // the abort signal has a chance to be checked between iterations.
 // ---------------------------------------------------------------------------
@@ -232,27 +199,26 @@ describe("OmFileReader abort signal support", () => {
 
   // -- Abort during read ---------------------------------------------------
 
-  it("read() should abort mid-operation when signal fires during I/O", async () => {
+  it.each(["read", "readInto"] as const)("%s aborts during I/O without publishing partial output", async (method) => {
+    const reader = await OmFileReader.create(innerBackend);
     const controller = new AbortController();
-    // Abort after the 2nd getBytes call. The full 5x5 read with 2x2 chunks
-    // needs multiple getBytes calls, so aborting after 2 should interrupt it.
-    const abortBackend = new AbortAfterNBackend(innerBackend, controller, 2);
-
-    const reader = new OmFileReader(abortBackend, wasm);
-    await reader.initialize();
-
-    await expect(
-      reader.read({
-        type: OmDataType.FloatArray,
-        ranges: fullRange,
-        signal: controller.signal,
-      })
-    ).rejects.toThrow("This operation was aborted");
-
-    // The backend should have been called, but the read should not have completed
-    expect(abortBackend.getBytesCallCount).toBeGreaterThanOrEqual(2);
-
-    reader.dispose();
+    const output = new Float32Array(25).fill(-1);
+    const options = { type: OmDataType.FloatArray, ranges: fullRange, output } as const;
+    const original = innerBackend.getBytes.bind(innerBackend);
+    vi.spyOn(innerBackend, "getBytes").mockImplementationOnce((offset, size) => {
+      controller.abort();
+      return original(offset, size);
+    });
+    try {
+      await expect(reader[method]({ ...options, signal: controller.signal })).rejects.toThrow(/aborted/i);
+      if (method === "readInto") {
+        expect(output.every((value) => value === -1)).toBe(true);
+        await reader.readInto(options);
+        expect(output).toEqual(Float32Array.from({ length: 25 }, (_, i) => i));
+      }
+    } finally {
+      reader.dispose();
+    }
   });
 
   // -- Normal read still works with a signal that never fires ---------------
