@@ -96,10 +96,6 @@ describe("WASM memory", () => {
     try {
       await reader.initialize();
       const heap = wasm.HEAPU8;
-      const narrow = new Uint8Array(25) as unknown as Float32Array;
-      await expect(reader.readInto({ type: OmDataType.FloatArray, ranges, output: narrow })).rejects.toThrow(
-        "4 bytes per element"
-      );
       const storage = new Float32Array(heap.byteLength / 4 + 2).fill(-1);
       const output = storage.subarray(1, -1);
       await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });

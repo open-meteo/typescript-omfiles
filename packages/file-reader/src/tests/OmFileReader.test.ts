@@ -2,6 +2,7 @@ import { describe, beforeAll, afterEach, it, expect, beforeEach } from "vitest";
 import { initWasm, WasmModule } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
+import { runInNewContext } from "node:vm";
 import { CompressionType, OmDataType, Range, TypedArray } from "../lib/types";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
 import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
@@ -135,6 +136,27 @@ describe("OmFileReader", () => {
     await expect(reader.readInto({ type: OmDataType.FloatArray, output, ranges: dimReadRange })).resolves.not.toThrow();
 
     expect(output).toStrictEqual(new Float32Array([0, 1, 5, 6]));
+  });
+
+  it("checks the actual output array kind across realms and subclasses", async () => {
+    await reader.initialize();
+    const options = {
+      type: OmDataType.FloatArray as const,
+      ranges: reader.getDimensions().map(() => ({ start: 0, end: 2 })),
+    };
+    const disguised = Object.defineProperty(new Int32Array(4), Symbol.toStringTag, { value: "Float32Array" });
+    for (const output of [new Int32Array(4), new Uint8Array(4), disguised]) {
+      await expect(reader.readInto({ ...options, output: output as unknown as Float32Array })).rejects.toThrow(
+        new TypeError("Expected Float32Array")
+      );
+    }
+
+    class Samples extends Float32Array {}
+    const foreign = runInNewContext("new Float32Array(4)") as Float32Array;
+    for (const output of [foreign, new Samples(4)]) {
+      await reader.readInto({ ...options, output });
+      expect(Array.from(output)).toEqual([0, 1, 5, 6]);
+    }
   });
 
   it("should fail with invalid dimensions", async () => {

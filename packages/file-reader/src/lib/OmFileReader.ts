@@ -12,6 +12,9 @@ import {
 import { runLimited, throwIfAborted } from "./utils";
 import { WasmModule, initWasm, getWasmModule } from "./wasm";
 
+// The intrinsic getter works across realms and ignores custom Symbol.toStringTag values.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+
 const arrayTypes = {
   [OmDataType.Int8Array]: Int8Array,
   [OmDataType.Uint8Array]: Uint8Array,
@@ -431,10 +434,9 @@ export class OmFileReader {
   async readInto<T extends keyof OmDataTypeToTypedArray>(options: OmFileReadIntoOptions<T>): Promise<void> {
     const { type, output } = options;
     const count = this.validateSelection(options, type);
-    const width = arrayTypes[type].BYTES_PER_ELEMENT;
-    if (output.BYTES_PER_ELEMENT !== width) {
-      throw new Error(`Expected an output array with ${width} bytes per element`);
-    }
+    const expected = arrayTypes[type].name;
+    if (Reflect.get(typedArrayPrototype, Symbol.toStringTag, output) !== expected)
+      throw new TypeError(`Expected ${expected}`);
     if (output.length < count) {
       throw new Error(`Output array is too small: needs ${count} elements, has ${output.length}`);
     }
