@@ -35,9 +35,11 @@ export class OmFileReader {
   private readers = { count: 0 };
   private variable: number | null;
   private variableDataPtr: number | null;
-  private metadataCache = new Map<string, OffsetSize>();
-  private nextChild = 0;
-  private pendingChild?: Promise<OmFileReader>;
+  private children?: {
+    byName: Map<string, OffsetSize>;
+    next: number;
+    pending?: Promise<OmFileReader>;
+  };
 
   constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
     this.backend = backend;
@@ -94,7 +96,6 @@ export class OmFileReader {
       if (this.variable !== null) this.dispose();
       this.variable = variable;
       this.variableDataPtr = variableDataPtr;
-      this.resetChildIndex();
     } catch (error) {
       this.wasm._free(variableDataPtr);
       throw error;
@@ -176,53 +177,47 @@ export class OmFileReader {
     return metadata ? this.initChildFromOffsetSize(metadata) : null;
   }
 
-  private resetChildIndex(): void {
-    this.metadataCache = new Map();
-    this.nextChild = 0;
-    this.pendingChild = undefined;
-  }
-
   /** Scan each direct child once. Cache locations, never disposable readers. */
   async getChildByName(name: string): Promise<OmFileReader | null> {
     const count = this.numberOfChildren();
-    const cache = this.metadataCache;
-    for (;;) {
-      if (cache !== this.metadataCache) throw new Error("Reader changed during child lookup");
-      const cached = cache.get(name);
+    if (!count) return null;
+    const children = (this.children ??= { next: 0, byName: new Map<string, OffsetSize>() });
+    while (children === this.children) {
+      const cached = children.byName.get(name);
       if (cached) {
         const child = await this.initChildFromOffsetSize(cached);
-        if (cache === this.metadataCache) return child;
+        if (children === this.children) return child;
         child.dispose();
-        throw new Error("Reader changed during child lookup");
+        break;
       }
-      if (this.nextChild === count) return null;
+      if (children.next === count) return null;
 
       // Only the caller starting a fetch indexes it and owns the resulting reader.
-      if (this.pendingChild) {
-        await this.pendingChild;
+      if (children.pending) {
+        await children.pending;
         continue;
       }
-      const location = this._getChildMetadata(this.nextChild);
+      const location = this._getChildMetadata(children.next);
       if (!location) throw new Error("Invalid child metadata");
-      const pending = this.initChildFromOffsetSize(location);
-      this.pendingChild = pending;
+      children.pending = this.initChildFromOffsetSize(location);
       let child: OmFileReader | undefined;
       try {
-        child = await pending;
-        if (this.pendingChild !== pending) throw new Error("Reader changed during child lookup");
+        child = await children.pending;
+        if (children !== this.children) break;
         const found = child.getName();
-        if (found && !cache.has(found)) cache.set(found, location);
-        this.nextChild++;
+        if (found && !children.byName.has(found)) children.byName.set(found, location);
+        children.next++;
         if (found === name) {
           const match = child;
           child = undefined;
           return match;
         }
       } finally {
-        if (this.pendingChild === pending) this.pendingChild = undefined;
+        children.pending = undefined;
         child?.dispose();
       }
     }
+    throw new Error("Reader changed during child lookup");
   }
 
   async initChildFromOffsetSize(offsetSize: OffsetSize): Promise<OmFileReader> {
@@ -771,13 +766,12 @@ export class OmFileReader {
 
   // Clean up resources when done
   dispose(): void {
-    this.resetChildIndex();
+    this.children = undefined;
     if (this.variableDataPtr !== null) {
       if (this.readers.count === 0) this.wasm._free(this.variableDataPtr);
       else this.readers = { count: 0 };
       this.variableDataPtr = null;
     }
     this.variable = null;
-    this.metadataCache.clear();
   }
 }
