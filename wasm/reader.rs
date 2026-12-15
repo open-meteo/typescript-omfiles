@@ -312,6 +312,11 @@ pub extern "C" fn read_length(read: &Read) -> usize {
     read.len
 }
 
+#[no_mangle]
+pub extern "C" fn read_is_payload(read: &Read) -> bool {
+    matches!(read.cursor.current(), Some(ReadStep::Data(_)))
+}
+
 // Null indicates a prefetch request. Only a completed contiguous read exposes output.
 #[no_mangle]
 pub extern "C" fn read_buffer(read: &Read) -> *mut u8 {

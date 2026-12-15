@@ -149,10 +149,13 @@ describe("WASM memory", () => {
     try {
       await reader.initialize();
       const selection = ranges.map((range) => ({ ...range }));
-      const pending = reader.read({ ranges: selection, type: OmDataType.FloatArray });
-      selection[0].end = 1;
-      reader.dispose();
-      expect(await pending).toEqual(expected);
+      const prefetch = vi.spyOn(backend, "collectPrefetchTasks").mockImplementationOnce(() => {
+        selection[0].end = 1;
+        reader.dispose();
+        return Promise.resolve([]);
+      });
+      expect(await reader.read({ ranges: selection, type: OmDataType.FloatArray })).toEqual(expected);
+      expect(prefetch).toHaveBeenCalled();
       expect(tracked.live.size).toBe(0);
     } finally {
       reader.dispose();
@@ -166,13 +169,6 @@ describe("WASM memory", () => {
     const reader = new OmFileReader(backend);
     try {
       await reader.initialize();
-      // The first request (index) yields before the first payload cache miss.
-      let first = true;
-      backend.isCached = () => {
-        const hit = first;
-        first = false;
-        return hit;
-      };
       const ends: number[] = [];
       tracked.wasm.variable_range = (handle, axis, start, end) => {
         if (axis === 0) ends.push(end);

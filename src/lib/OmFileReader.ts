@@ -416,9 +416,14 @@ export class OmFileReader {
           break;
         }
         if (ptr) {
-          // Start parallel prefetch only on the first miss. A read already owns
+          // Start parallel prefetch only on the first payload miss. A read owns
           // its plan and can finish even if the reader was replaced during I/O.
-          if (warm && this.#current === variable && !this.backend.isCached?.(offset, size)) {
+          if (
+            warm &&
+            this.#current === variable &&
+            read.read_is_payload(handle) &&
+            !this.backend.isCached?.(offset, size)
+          ) {
             await this.execute({
               ranges: warm,
               ioSizeMax,

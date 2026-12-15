@@ -30,11 +30,13 @@ it("decodes all-NaN FPX64 chunks without fetching empty ranges", async () => {
   const backend = Object.assign(new FileBackendNode(fixture), {
     collectPrefetchTasks: vi.fn().mockResolvedValue([]),
   });
-  const getBytes = vi.spyOn(backend, "getBytes");
   const reader = await openFixture(backend);
+  const getBytes = vi.spyOn(backend, "getBytes");
   const options = selection(15, 14, 2, 5);
   await reader.readPrefetch(options);
+  expect(getBytes).toHaveBeenCalledTimes(1); // Only the chunk index.
   expect(await reader.read(options)).toEqual(new Float64Array(10).fill(NaN));
+  expect(getBytes).toHaveBeenCalledTimes(2);
   expect(getBytes.mock.calls.map(([, size]) => size)).not.toContain(0);
   expect(backend.collectPrefetchTasks).not.toHaveBeenCalled();
 });

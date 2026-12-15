@@ -14,6 +14,7 @@ export interface WasmModule {
   read_next(handle: number): number;
   read_length(handle: number): number;
   read_buffer(handle: number): number;
+  read_is_payload(handle: number): number;
   read_close(handle: number): void;
 
   legacy_header_size(): number;
