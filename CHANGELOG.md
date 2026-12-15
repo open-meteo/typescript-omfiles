@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.0.22](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.21...v0.0.22) (2026-12-15)
+
+
+### Bug Fixes
+
+* decode FPX64 arrays with the corrected C reader ([#160](https://github.com/open-meteo/typescript-omfiles/issues/160)) ([0cab881](https://github.com/open-meteo/typescript-omfiles/commit/0cab881a649b81447bdd296980dbb8edf2281805))
+* permissions in semantic pr check workflow ([#147](https://github.com/open-meteo/typescript-omfiles/issues/147)) ([64950ba](https://github.com/open-meteo/typescript-omfiles/commit/64950ba12da136b1203e35471cddc2db400bf72c))
+* validate reader selections and correct resource management ([#157](https://github.com/open-meteo/typescript-omfiles/issues/157)) ([fe2d97f](https://github.com/open-meteo/typescript-omfiles/commit/fe2d97f79273f31c1f444eb22ca9691b51bac35d))
+
+
+### Performance Improvements
+
+* optimize hierarchical lookup and cached reads ([#158](https://github.com/open-meteo/typescript-omfiles/issues/158)) ([5137e58](https://github.com/open-meteo/typescript-omfiles/commit/5137e585efa8b6ee8965a347c9430d1fb1fe0c23))
+
 ## [0.0.21](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.20...v0.0.21) (2026-10-29)
 
 

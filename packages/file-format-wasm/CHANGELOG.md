@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.22](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.21...v0.0.22) (2026-12-15)
+
+
+### Bug Fixes
+
+* decode FPX64 arrays with the corrected C reader ([#160](https://github.com/open-meteo/typescript-omfiles/issues/160)) ([0cab881](https://github.com/open-meteo/typescript-omfiles/commit/0cab881a649b81447bdd296980dbb8edf2281805))
+
 ## [0.0.21](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.20...v0.0.21) (2026-10-29)
 
 
