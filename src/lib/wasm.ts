@@ -61,11 +61,14 @@ export async function createWasm(): Promise<WasmModule> {
 }
 
 let wasmModule: WasmModule | undefined;
-let initialization: Promise<WasmModule> | undefined;
+let initialization: Promise<void> | undefined;
 
-export function initWasm(): Promise<WasmModule> {
+/** Preload the shared reader runtime. OmFileReader.create also initializes it on demand. */
+export function initWasm(): Promise<void> {
   initialization ??= createWasm().then(
-    (module) => (wasmModule = module),
+    (module) => {
+      wasmModule = module;
+    },
     (cause: unknown) => {
       initialization = undefined;
       throw new Error("Failed to initialize WASM module", { cause });

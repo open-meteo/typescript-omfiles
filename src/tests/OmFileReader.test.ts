@@ -1,5 +1,5 @@
 import { vi, describe, beforeAll, afterEach, it, expect, beforeEach } from "vitest";
-import { initWasm, WasmModule } from "../lib/wasm";
+import { initWasm } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
 import { runInNewContext } from "node:vm";
@@ -11,18 +11,17 @@ import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
 
 describe("OmFileReader", () => {
   let reader: OmFileReader;
-  let wasm: WasmModule;
   let backend: OmFileReaderBackend;
 
   // Initialize WASM and load test file before all tests
   beforeAll(async () => {
-    wasm = await initWasm();
+    await initWasm();
   });
 
   beforeEach(() => {
     const testFilePath = path.join(__dirname, "../../test-data/read_test.om");
     backend = new FileBackendNode(testFilePath);
-    reader = new OmFileReader(backend, wasm);
+    reader = new OmFileReader(backend);
   });
 
   afterEach(async () => {
@@ -235,17 +234,16 @@ describe("OmFileReader", () => {
 
 describe("OmFileReader hierarchical file navigation", () => {
   let reader: OmFileReader;
-  let wasm: WasmModule;
   let backend: OmFileReaderBackend;
 
   beforeAll(async () => {
-    wasm = await initWasm();
+    await initWasm();
   });
 
   beforeEach(async () => {
     const testFilePath = path.join(__dirname, "../../test-data/hierarchical.om");
     backend = new FileBackendNode(testFilePath);
-    reader = new OmFileReader(backend, wasm);
+    reader = new OmFileReader(backend);
     await reader.initialize();
   });
 

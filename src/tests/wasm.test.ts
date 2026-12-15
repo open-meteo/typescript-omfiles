@@ -1,10 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { createWasm } from "../lib/wasm";
-import { initWasm } from "../index.node";
+import { createWasm, getWasmModule } from "../lib/wasm";
+import * as reader from "../index.node";
 
 describe("WASM runtime", () => {
   it("loads independent instances with only reader bindings", async () => {
-    const first = await initWasm();
+    expect(reader).not.toHaveProperty("getWasmModule");
+    expect(await reader.initWasm()).toBeUndefined();
+    const first = getWasmModule();
     const other = await createWasm();
     expect(first.bytes.buffer).not.toBe(other.bytes.buffer);
     expect(first).not.toHaveProperty("malloc");

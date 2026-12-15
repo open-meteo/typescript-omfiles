@@ -9,7 +9,7 @@ import {
   OmFilePrefetchReadOptions,
 } from "./types";
 import { runLimited, throwIfAborted } from "./utils";
-import { WasmModule, initWasm, getWasmModule } from "./wasm";
+import { initWasm, getWasmModule } from "./wasm";
 
 const textDecoder = new TextDecoder();
 
@@ -34,9 +34,8 @@ interface ChildLocation extends OffsetSize {
 }
 
 export class OmFileReader {
-  private backend: OmFileReaderBackend;
-  private wasm: WasmModule;
-  private current?: { handle: number; type: number };
+  readonly #wasm = getWasmModule();
+  #current?: { handle: number; type: number };
   private dimensions?: number[];
   private children?: {
     byName: Map<string, ChildLocation>;
@@ -44,24 +43,18 @@ export class OmFileReader {
     scanning?: ChildLocation;
   };
 
-  constructor(backend: OmFileReaderBackend, wasm?: WasmModule) {
-    this.backend = backend;
-    this.wasm = wasm ?? getWasmModule();
-  }
+  constructor(private readonly backend: OmFileReaderBackend) {}
 
   /**
    * Static factory method to create and initialize an OmFileReader
    */
   static async create(backend: OmFileReaderBackend): Promise<OmFileReader> {
-    // Make sure WASM is initialized
-    const wasm = await initWasm();
-    const reader = new OmFileReader(backend, wasm);
-    await reader.initialize();
-    return reader;
+    await initWasm();
+    return new OmFileReader(backend).initialize();
   }
 
   async initialize(): Promise<OmFileReader> {
-    const trailerSize = this.wasm.trailer_size();
+    const trailerSize = this.#wasm.trailer_size();
     const fileSize = await this.backend.count();
     if (fileSize < trailerSize) throw new Error("File too small to contain trailer");
 
@@ -69,32 +62,32 @@ export class OmFileReader {
     const handle = this.newVariable();
     try {
       this.copyRecord(handle, trailer);
-      const ptr = this.wasm.variable_trailer(handle);
-      const root = ptr ? this.location(ptr) : { offset: 0, size: this.wasm.legacy_header_size() };
+      const ptr = this.#wasm.variable_trailer(handle);
+      const root = ptr ? this.location(ptr) : { offset: 0, size: this.#wasm.legacy_header_size() };
       const data = await this.getBytes(root.offset, root.size);
       return this.installVariable(handle, data, !ptr);
     } catch (error) {
-      this.wasm.variable_close(handle);
+      this.#wasm.variable_close(handle);
       throw error;
     }
   }
 
   private location(ptr: number): OffsetSize {
-    const view = this.wasm.view;
+    const view = this.#wasm.view;
     return { offset: Number(view.getBigUint64(ptr, true)), size: Number(view.getBigUint64(ptr + 8, true)) };
   }
 
   private newVariable(): number {
-    const handle = this.wasm.variable_new();
+    const handle = this.#wasm.variable_new();
     if (!handle) throw new Error("Failed to allocate variable handle");
     return handle;
   }
 
   private copyRecord(handle: number, data: Uint8Array): void {
     if (data.length >= 2 ** 31) throw new RangeError("Variable metadata is too large");
-    const ptr = this.wasm.variable_buffer(handle, data.length);
+    const ptr = this.#wasm.variable_buffer(handle, data.length);
     if (!ptr) throw new Error("Failed to allocate variable buffer");
-    this.wasm.bytes.set(data, ptr);
+    this.#wasm.bytes.set(data, ptr);
   }
 
   private loadVariable(data: Uint8Array): this {
@@ -102,47 +95,47 @@ export class OmFileReader {
     try {
       return this.installVariable(handle, data, false);
     } catch (error) {
-      this.wasm.variable_close(handle);
+      this.#wasm.variable_close(handle);
       throw error;
     }
   }
 
   private installVariable(handle: number, data: Uint8Array, legacy: boolean): this {
     this.copyRecord(handle, data);
-    const status = this.wasm.variable_validate(handle, legacy);
+    const status = this.#wasm.variable_validate(handle, legacy);
     if (status === -2) throw new Error("Not a valid OM file");
     if (status < 0) throw new Error("Invalid or truncated variable metadata");
     if (!status) throw new Error("Failed to allocate variable metadata");
-    const type = this.wasm.variable_type(handle);
+    const type = this.#wasm.variable_type(handle);
     this.dispose();
-    this.current = { handle, type };
+    this.#current = { handle, type };
     return this;
   }
 
-  private get variable() {
-    if (!this.current) throw new Error("Reader not initialized");
-    return this.current;
+  get #variable() {
+    if (!this.#current) throw new Error("Reader not initialized");
+    return this.#current;
   }
 
   private _getString(strPtr: number, strLen: number): string {
-    const bytes = this.wasm.bytes.subarray(strPtr, strPtr + strLen);
+    const bytes = this.#wasm.bytes.subarray(strPtr, strPtr + strLen);
     return textDecoder.decode(bytes);
   }
 
   dataType(): number {
-    return this.variable.type;
+    return this.#variable.type;
   }
 
   compression(): number {
-    return this.wasm.variable_compression(this.variable.handle);
+    return this.#wasm.variable_compression(this.#variable.handle);
   }
 
   scaleFactor(): number {
-    return this.wasm.variable_scale(this.variable.handle);
+    return this.#wasm.variable_scale(this.#variable.handle);
   }
 
   addOffset(): number {
-    return this.wasm.variable_offset(this.variable.handle);
+    return this.#wasm.variable_offset(this.#variable.handle);
   }
 
   getDimensions(): number[] {
@@ -159,19 +152,19 @@ export class OmFileReader {
   }
 
   private axes(chunks: boolean): number[] {
-    const { handle } = this.variable;
-    const length = this.wasm.variable_rank(handle);
-    return Array.from({ length }, (_, i) => this.wasm.variable_axis(handle, i, chunks));
+    const { handle } = this.#variable;
+    const length = this.#wasm.variable_rank(handle);
+    return Array.from({ length }, (_, i) => this.#wasm.variable_axis(handle, i, chunks));
   }
 
   getName(): string | null {
-    const { handle } = this.variable;
-    const length = this.wasm.variable_name_length(handle);
-    return length ? this._getString(this.wasm.variable_name(handle), length) : null;
+    const { handle } = this.#variable;
+    const length = this.#wasm.variable_name_length(handle);
+    return length ? this._getString(this.#wasm.variable_name(handle), length) : null;
   }
 
   numberOfChildren(): number {
-    return this.wasm.variable_children(this.variable.handle);
+    return this.#wasm.variable_children(this.#variable.handle);
   }
 
   async getChild(index: number): Promise<OmFileReader | null> {
@@ -203,7 +196,7 @@ export class OmFileReader {
 
           // The caller that started the scan indexes the child before waiters resume.
           if (!scan && children.byName.get(name) !== location) continue;
-          candidate ??= new OmFileReader(this.backend, this.wasm);
+          candidate ??= new OmFileReader(this.backend);
           candidate.loadVariable(bytes);
           if (scan) {
             const found = candidate.getName();
@@ -228,11 +221,11 @@ export class OmFileReader {
 
   async initChildFromOffsetSize(offsetSize: OffsetSize): Promise<OmFileReader> {
     const data = await this.getBytes(offsetSize.offset, offsetSize.size);
-    return new OmFileReader(this.backend, this.wasm).loadVariable(data);
+    return new OmFileReader(this.backend).loadVariable(data);
   }
 
   private _getChildMetadata(index: number): OffsetSize | null {
-    const ptr = this.wasm.variable_child(this.variable.handle, index);
+    const ptr = this.#wasm.variable_child(this.#variable.handle, index);
     return ptr ? this.location(ptr) : null;
   }
 
@@ -262,10 +255,10 @@ export class OmFileReader {
   }
 
   readScalar<T>(dataType: OmDataType): T | null {
-    const { handle, type } = this.variable;
+    const { handle, type } = this.#variable;
     if (type !== dataType.valueOf()) return null;
-    const value = this.wasm.variable_scalar(handle);
-    const view = this.wasm.view;
+    const value = this.#wasm.variable_scalar(handle);
+    const view = this.#wasm.view;
     if (!value) return null;
     switch (dataType) {
       case OmDataType.Int8:
@@ -289,7 +282,7 @@ export class OmFileReader {
       case OmDataType.Double:
         return view.getFloat64(value, true) as T;
       case OmDataType.String: {
-        const size = this.wasm.variable_scalar_length(handle);
+        const size = this.#wasm.variable_scalar_length(handle);
         return size ? (this._getString(value, size) as T) : null;
       }
       default:
@@ -391,8 +384,8 @@ export class OmFileReader {
     output?: TypedArray
   ): Promise<void> {
     const { ranges, ioSizeMax = 65536n, ioSizeMerge = 2048n, prefetchConcurrency, signal } = options;
-    const read = this.wasm;
-    const variable = this.variable;
+    const read = this.#wasm;
+    const variable = this.#variable;
     const tasks: (() => Promise<void>)[] = [];
     const seen = output ? undefined : new Set<number>();
     // Another read may overwrite the variable's planning scratch during I/O.
@@ -404,9 +397,9 @@ export class OmFileReader {
     const selection = warm ?? ranges;
     for (let i = 0; i < selection.length; i++) {
       const { start, end } = selection[i];
-      read.variable_range(this.variable.handle, i, start, end);
+      read.variable_range(this.#variable.handle, i, start, end);
     }
-    const handle = read.read_open(this.variable.handle, ioSizeMax, ioSizeMerge, !output);
+    const handle = read.read_open(this.#variable.handle, ioSizeMax, ioSizeMerge, !output);
     if (handle === 0) throw new Error("Failed to allocate read handle");
     if (handle < 0) throw new Error(`Failed to allocate or initialize read operation (error code ${-handle})`);
     try {
@@ -418,14 +411,14 @@ export class OmFileReader {
         if (offset === -1) {
           if (output) {
             const target = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
-            target.set(this.wasm.bytes.subarray(ptr, ptr + size));
+            target.set(this.#wasm.bytes.subarray(ptr, ptr + size));
           }
           break;
         }
         if (ptr) {
           // Start parallel prefetch only on the first miss. A read already owns
           // its plan and can finish even if the reader was replaced during I/O.
-          if (warm && this.current === variable && !this.backend.isCached?.(offset, size)) {
+          if (warm && this.#current === variable && !this.backend.isCached?.(offset, size)) {
             await this.execute({
               ranges: warm,
               ioSizeMax,
@@ -437,7 +430,7 @@ export class OmFileReader {
             throwIfAborted(signal);
           }
           const data = await this.getBytes(offset, size, signal);
-          this.wasm.bytes.set(data, ptr);
+          this.#wasm.bytes.set(data, ptr);
         } else {
           for (const task of await this.backend.collectPrefetchTasks!(offset, size, signal, seen)) tasks.push(task);
         }
@@ -465,8 +458,8 @@ export class OmFileReader {
   }
 
   dispose(): void {
-    if (this.current) this.wasm.variable_close(this.current.handle);
-    this.current = undefined;
+    if (this.#current) this.#wasm.variable_close(this.#current.handle);
+    this.#current = undefined;
     this.dimensions = undefined;
     this.children = undefined;
   }
