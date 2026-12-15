@@ -82,7 +82,9 @@ npm test
 ```
 
 For an existing checkout, run `git submodule update --init` after pulling.
-To test a local core, set `OM_CORE_ROOT` to its absolute path.
+To test another core revision, check it out in `wasm/om-file-format-core`
+and rerun `npm run build:wasm`. Run Cargo commands from `wasm/` so Cargo
+loads the WebAssembly target and linker settings.
 
 ### Compatibility
 

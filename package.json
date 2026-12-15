@@ -23,7 +23,8 @@
   },
   "scripts": {
     "clean": "rm -rf dist",
-    "build:wasm": "bash scripts/build-wasm.sh",
+    "build:wasm": "cd wasm && cargo rustc --frozen --release -- -Clink-arg=--compress-relocations",
+    "postbuild:wasm": "mkdir -p dist && cp wasm/target/wasm32-unknown-unknown/release/om_file_format.wasm dist/ && cp wasm/om-file-format-core/LICENSE dist/LICENSE.om-file-format-core",
     "build": "npm run build:wasm && rollup -c",
     "lint": "eslint . && tsc --noEmit",
     "format": "prettier --write .",
