@@ -90,8 +90,7 @@ export class OmFileReader {
       }
       const variable = this.wasm.om_variable_init(variableDataPtr);
       if (!variable) throw new Error("Failed to initialize variable");
-      // Commit a replacement only after the new record is ready.
-      this.dispose();
+      if (this.variable !== null) this.dispose();
       this.variable = variable;
       this.variableDataPtr = variableDataPtr;
     } catch (error) {
