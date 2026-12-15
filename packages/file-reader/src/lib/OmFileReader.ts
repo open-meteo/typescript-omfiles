@@ -189,7 +189,12 @@ export class OmFileReader {
     for (;;) {
       if (cache !== this.metadataCache) throw new Error("Reader changed during child lookup");
       const cached = cache.get(name);
-      if (cached) return this.initChildFromOffsetSize(cached);
+      if (cached) {
+        const child = await this.initChildFromOffsetSize(cached);
+        if (cache === this.metadataCache) return child;
+        child.dispose();
+        throw new Error("Reader changed during child lookup");
+      }
       if (this.nextChild === count) return null;
 
       // Only the caller starting a fetch indexes it and owns the resulting reader.

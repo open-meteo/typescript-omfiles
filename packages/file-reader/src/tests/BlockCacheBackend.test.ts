@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
 import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
+import { FileBackend } from "../lib/backends/FileBackend";
 import { LruBlockCache } from "../lib/BlockCache";
 
 /** Let every queued microtask run before asserting. */
@@ -58,6 +59,17 @@ describe("BlockCacheBackend – shared block fetches", () => {
     expect(cached.isCached(8, 24)).toBe(true);
     expect(cached.isCached(8, 25)).toBe(false);
     expect(await cached.collectPrefetchTasks(8, 25)).toHaveLength(1);
+  });
+
+  it("keeps requested blocks resident when prefetch fills the cache", async () => {
+    const cached = BlockCacheBackend.withBigIntKeys(new FileBackend(new Uint8Array(48)), new LruBlockCache(16, 2), 0n);
+    await cached.getBytes(32, 16);
+    await cached.getBytes(0, 16);
+
+    const tasks = await cached.collectPrefetchTasks(16, 32);
+    await Promise.all(tasks.map((task) => task()));
+    expect(cached.isCached(16, 32)).toBe(true);
+    expect(cached.isCached(0, 16)).toBe(false);
   });
 
   it("deduplicates concurrent reads of the same block", async () => {

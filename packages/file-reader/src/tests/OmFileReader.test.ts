@@ -270,8 +270,10 @@ describe("OmFileReader hierarchical file navigation", () => {
     child?.dispose();
     expect(reads).toHaveBeenCalledTimes(2);
     const pending = reader.getChildByName("missing");
+    const cached = reader.getChildByName("child_0").then((child) => child?.dispose());
     reader.dispose();
     await expect(pending).rejects.toThrow("Reader changed");
+    await expect(cached).rejects.toThrow("Reader changed");
     await reader.initialize();
     expect(await reader.getChildByName("missing")).toBeNull();
   });

@@ -17,8 +17,8 @@ export type BlockFetch = (signal: AbortSignal) => Promise<Uint8Array>;
 export interface BlockCache<K = bigint> {
   keyKind: KeyKind;
 
-  /** Synchronous hint for blocks already resident in memory. */
-  has?(key: K): boolean;
+  /** Check memory residency. Prefetch also refreshes the eviction order on a hit. */
+  has?(key: K, refresh?: boolean): boolean;
 
   /** Returns the block size used by the cache. */
   blockSize(): number;
@@ -56,8 +56,17 @@ export class LruBlockCache implements BlockCache {
     return this._blockSize;
   }
 
-  has(key: bigint): boolean {
-    return this.cache.has(key);
+  has(key: bigint, refresh = false): boolean {
+    return refresh ? this.getCached(key) !== undefined : this.cache.has(key);
+  }
+
+  private getCached(key: bigint): Uint8Array | undefined {
+    const cached = this.cache.get(key);
+    if (cached) {
+      this.cache.delete(key);
+      this.cache.set(key, cached);
+    }
+    return cached;
   }
 
   size(_key: bigint): Promise<number | undefined> {
@@ -66,14 +75,8 @@ export class LruBlockCache implements BlockCache {
 
   async get(key: bigint, fetchFn: BlockFetch, _fileSize?: number, signal?: AbortSignal): Promise<Uint8Array> {
     throwIfAborted(signal);
-    // Check cache
-    const cached = this.cache.get(key);
-    if (cached) {
-      // Move to end (LRU refresh) - Map preserves insertion order
-      this.cache.delete(key);
-      this.cache.set(key, cached);
-      return cached;
-    }
+    const cached = this.getCached(key);
+    if (cached) return cached;
 
     return this.inflight.get(
       key,
