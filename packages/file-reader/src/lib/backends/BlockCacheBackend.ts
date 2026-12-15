@@ -111,7 +111,7 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
 
   async getBytes(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
     throwIfAborted(signal);
-    const fileSize = await this.count(signal);
+    const fileSize = this.cachedCount ?? (await this.count(signal));
 
     const startBlockFromEnd = this.getBlockIdxFromEnd(offset + size - 1, fileSize);
     const endBlockFromEnd = this.getBlockIdxFromEnd(offset, fileSize);
@@ -145,22 +145,40 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     return output;
   }
 
+  isCached(offset: number, size: number): boolean {
+    const fileSize = this.cachedCount;
+    if (fileSize === null || !this.cache.has) return false;
+    const first = this.getBlockIdxFromEnd(offset + size - 1, fileSize);
+    const last = this.getBlockIdxFromEnd(offset, fileSize);
+    for (let block = first; block <= last; block++) {
+      if (!this.cache.has(this.getBlockKey(block))) return false;
+    }
+    return true;
+  }
+
   /**
    * Collects block fetch tasks for a given range without executing them.
    * Returns an array of functions that, when called, will fetch and cache the block.
    */
-  async collectPrefetchTasks(offset: number, size: number, signal?: AbortSignal): Promise<(() => Promise<void>)[]> {
+  async collectPrefetchTasks(
+    offset: number,
+    size: number,
+    signal?: AbortSignal,
+    seen?: Set<number>
+  ): Promise<(() => Promise<void>)[]> {
     throwIfAborted(signal);
-    const fileSize = await this.count(signal);
+    const fileSize = this.cachedCount ?? (await this.count(signal));
     const startBlockFromEnd = this.getBlockIdxFromEnd(offset + size - 1, fileSize);
     const endBlockFromEnd = this.getBlockIdxFromEnd(offset, fileSize);
 
     const tasks: (() => Promise<void>)[] = [];
 
-    for (let blockIdxFromEnd = startBlockFromEnd; blockIdxFromEnd <= endBlockFromEnd; blockIdxFromEnd++) {
-      const { start: blockStart, end: blockEnd } = this.getBlockRange(blockIdxFromEnd, fileSize);
-      const key = this.getBlockKey(blockIdxFromEnd);
-
+    for (let block = startBlockFromEnd; block <= endBlockFromEnd; block++) {
+      if (seen?.has(block)) continue;
+      const key = this.getBlockKey(block);
+      if (this.cache.has?.(key)) continue;
+      seen?.add(block);
+      const { start: blockStart, end: blockEnd } = this.getBlockRange(block, fileSize);
       tasks.push(async () => {
         await this.cache.prefetch(
           key,

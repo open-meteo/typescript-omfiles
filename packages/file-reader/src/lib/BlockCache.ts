@@ -17,6 +17,9 @@ export type BlockFetch = (signal: AbortSignal) => Promise<Uint8Array>;
 export interface BlockCache<K = bigint> {
   keyKind: KeyKind;
 
+  /** Synchronous hint for blocks already resident in memory. */
+  has?(key: K): boolean;
+
   /** Returns the block size used by the cache. */
   blockSize(): number;
 
@@ -51,6 +54,10 @@ export class LruBlockCache implements BlockCache {
 
   blockSize(): number {
     return this._blockSize;
+  }
+
+  has(key: bigint): boolean {
+    return this.cache.has(key);
   }
 
   size(_key: bigint): Promise<number | undefined> {

@@ -43,6 +43,23 @@ const makeBackend = () => {
 };
 
 describe("BlockCacheBackend – shared block fetches", () => {
+  it("schedules only missing blocks once per operation, even for overlapping ranges", async () => {
+    const { backend, cached } = makeBackend();
+    const seen = new Set<number>();
+    const tasks = await cached.collectPrefetchTasks(8, 24, undefined, seen);
+    expect(tasks).toHaveLength(2);
+    expect(await cached.collectPrefetchTasks(16, 17, undefined, seen)).toHaveLength(1);
+    expect(cached.isCached(8, 24)).toBe(false);
+    const warm = Promise.all(tasks.map((task) => task()));
+    await flushMicrotasks();
+    expect(backend.calls).toHaveLength(2);
+    for (const call of backend.calls) call.resolve(new Uint8Array(call.size));
+    await warm;
+    expect(cached.isCached(8, 24)).toBe(true);
+    expect(cached.isCached(8, 25)).toBe(false);
+    expect(await cached.collectPrefetchTasks(8, 25)).toHaveLength(1);
+  });
+
   it("deduplicates concurrent reads of the same block", async () => {
     const { backend, cached } = makeBackend();
 

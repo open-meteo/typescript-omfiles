@@ -94,6 +94,10 @@ export class BrowserBlockCache implements BlockCache<string> {
     this.maxConcurrentFetches = options.maxConcurrentFetches ?? 10;
   }
 
+  has(key: string): boolean {
+    return this.memCache.has(this.resolveUrl(key));
+  }
+
   blockSize(): number {
     return this._blockSize;
   }
