@@ -3,18 +3,22 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use om_file_format_core::{
-    array::{IoLimits, ReadPlan, ReadStep, ReadTraversal, Scratch},
+    array::{Element, IoLimits, ReadBatch, ReadPlan, Scratch},
     format::{
-        header_type, FileRange, OwnedVariable, VariableView, LEGACY_HEADER_SIZE, TRAILER_SIZE,
+        header_type, DataType, Error, FileRange, HeaderType::OM_HEADER_LEGACY, OwnedVariable,
+        VariableView, LEGACY_HEADER_SIZE, TRAILER_SIZE,
     },
-    OmError_t::{self as Error, ERROR_INVALID_PARAMETER},
-    OmHeaderType_t::OM_HEADER_LEGACY,
 };
 use std::{
     alloc::{alloc, Layout},
+    cell::Cell,
+    future::{poll_fn, Future},
     mem,
     ops::Range,
+    pin::Pin,
     ptr,
+    rc::Rc,
+    task::{Context, Poll, Waker},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -200,14 +204,103 @@ pub unsafe extern "C" fn variable_close(variable: *mut Variable) {
     unsafe { drop(Box::from_raw(variable)) };
 }
 
-pub struct Read {
-    cursor: ReadTraversal,
-    scratch: Scratch,
-    input: Vec<u8>,
-    output: Vec<u64>,
-    output_bytes: usize,
-    prefetch: bool,
+// Keep the traversal shared across numeric types. Only decoding and exposing
+// the completed typed array depend on the element type.
+trait Output {
+    fn decode(&mut self, batch: ReadBatch<'_>, data: &[u8], scratch: &mut Scratch) -> Result<()>;
+    fn buffer(&mut self) -> (*mut u8, usize);
+}
+
+impl<T: Element> Output for Vec<T> {
+    fn decode(&mut self, batch: ReadBatch<'_>, data: &[u8], scratch: &mut Scratch) -> Result<()> {
+        batch.decode(data, self, scratch)
+    }
+
+    fn buffer(&mut self) -> (*mut u8, usize) {
+        (self.as_mut_ptr().cast(), size_of_val(self.as_slice()))
+    }
+}
+
+fn allocate_output(kind: DataType, len: usize) -> Result<Box<dyn Output>> {
+    use DataType::*;
+    match kind {
+        DATA_TYPE_INT8_ARRAY => output::<i8>(len),
+        DATA_TYPE_UINT8_ARRAY => output::<u8>(len),
+        DATA_TYPE_INT16_ARRAY => output::<i16>(len),
+        DATA_TYPE_UINT16_ARRAY => output::<u16>(len),
+        DATA_TYPE_INT32_ARRAY => output::<i32>(len),
+        DATA_TYPE_UINT32_ARRAY => output::<u32>(len),
+        DATA_TYPE_INT64_ARRAY => output::<i64>(len),
+        DATA_TYPE_UINT64_ARRAY => output::<u64>(len),
+        DATA_TYPE_FLOAT_ARRAY => output::<f32>(len),
+        DATA_TYPE_DOUBLE_ARRAY => output::<f64>(len),
+        _ => Err(Error::ERROR_INVALID_DATA_TYPE),
+    }
+}
+
+fn output<T: Element + Default + 'static>(len: usize) -> Result<Box<dyn Output>> {
+    let mut values = Box::new(Vec::new());
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| Error::ERROR_INVALID_PARAMETER)?;
+    values.resize(len, T::default());
+    Ok(values)
+}
+
+// Each poll publishes one request. JS fills the buffer before the next poll,
+// or drops the entire operation (including its borrowed iterators) on abort.
+#[derive(Clone, Copy, Default)]
+struct Request {
+    offset: u64,
     len: usize,
+    buffer: *mut u8,
+    payload: bool,
+}
+
+type Destination = Option<Box<dyn Output>>;
+
+pub struct Read {
+    request: Rc<Cell<Request>>,
+    operation: Pin<Box<dyn Future<Output = Result<Destination>>>>,
+    output: Destination,
+}
+
+async fn fetch(
+    request: &Cell<Request>,
+    range: Range<u64>,
+    payload: bool,
+    input: Option<&mut Vec<u8>>,
+) -> Result<()> {
+    let len =
+        usize::try_from(range.end - range.start).map_err(|_| Error::ERROR_INVALID_PARAMETER)?;
+    let buffer = if let Some(input) = input {
+        input
+            .try_reserve(len.saturating_sub(input.len()))
+            .map_err(|_| Error::ERROR_INVALID_PARAMETER)?;
+        input.resize(len, 0);
+        input.as_mut_ptr()
+    } else {
+        ptr::null_mut()
+    };
+    if len != 0 {
+        request.set(Request {
+            offset: range.start,
+            len,
+            buffer,
+            payload,
+        });
+        // The host resumes us explicitly with read_next after supplying the bytes.
+        let mut sent = false;
+        poll_fn(|_| {
+            if mem::replace(&mut sent, true) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+    Ok(())
 }
 
 impl Read {
@@ -218,64 +311,34 @@ impl Read {
         prefetch: bool,
     ) -> Result<Self> {
         let plan = ReadPlan::contiguous(view, ranges, limits)?;
-        let mut output = Vec::new();
-        let output_bytes = if prefetch { 0 } else { plan.output_bytes() };
-        output
-            .try_reserve_exact(output_bytes.div_ceil(8))
-            .map_err(|_| ERROR_INVALID_PARAMETER)?;
+        let mut output = if prefetch {
+            None
+        } else {
+            Some(allocate_output(view.data_type(), plan.output_len())?)
+        };
+        let mut scratch = Scratch::new(if prefetch { 0 } else { plan.buffer_size() })?;
+        let request = Rc::new(Cell::new(Request::default()));
+        let io = Rc::clone(&request);
+        let operation = Box::pin(async move {
+            let mut index = Vec::new();
+            let mut data = Vec::new();
+            for window in plan.index_reads() {
+                fetch(&io, window.bytes(), false, Some(&mut index)).await?;
+                for batch in window.batches(&index)? {
+                    let batch = batch?;
+                    fetch(&io, batch.bytes(), true, (!prefetch).then_some(&mut data)).await?;
+                    if let Some(out) = &mut output {
+                        out.decode(batch, &data, &mut scratch)?;
+                    }
+                }
+            }
+            Ok(output)
+        });
         Ok(Self {
-            output_bytes,
-            scratch: Scratch::new(if prefetch { 0 } else { plan.buffer_size() })?,
-            cursor: plan.into_traversal(),
-            input: Vec::new(),
-            output,
-            prefetch,
-            len: 0,
+            request,
+            operation,
+            output: None,
         })
-    }
-
-    fn consume(&mut self) -> Result<()> {
-        match self.cursor.current().ok_or(ERROR_INVALID_PARAMETER)? {
-            ReadStep::Index(_) => self.cursor.supply_index(mem::take(&mut self.input)),
-            ReadStep::Data(batch) => {
-                if !self.prefetch {
-                    batch.decode_untyped(
-                        &self.input,
-                        self.output.spare_capacity_mut(),
-                        &mut self.scratch,
-                    )?;
-                }
-                self.cursor.advance()
-            }
-        }
-    }
-
-    fn next(&mut self) -> Result<f64> {
-        if self.len != 0 {
-            self.consume()?;
-        }
-        loop {
-            let (range, fetch) = match self.cursor.current() {
-                None => {
-                    self.len = self.output_bytes;
-                    return Ok(-1.0);
-                }
-                Some(ReadStep::Index(range)) => (range, true),
-                Some(ReadStep::Data(batch)) => (batch.bytes(), !self.prefetch),
-            };
-            self.len =
-                usize::try_from(range.end - range.start).map_err(|_| ERROR_INVALID_PARAMETER)?;
-            if fetch {
-                self.input
-                    .try_reserve(self.len.saturating_sub(self.input.len()))
-                    .map_err(|_| ERROR_INVALID_PARAMETER)?;
-                self.input.resize(self.len, 0);
-            }
-            if self.len != 0 {
-                return Ok(range.start as f64);
-            }
-            self.consume()?;
-        }
     }
 }
 
@@ -298,27 +361,36 @@ pub extern "C" fn read_open(variable: &Variable, max: u64, merge: u64, prefetch:
 // Negative values indicate completion (-1) or a terminal error (<= -2).
 #[no_mangle]
 pub extern "C" fn read_next(read: &mut Read) -> f64 {
-    read.next().unwrap_or_else(|e| -2.0 - e as i32 as f64)
+    let mut cx = Context::from_waker(Waker::noop());
+    match read.operation.as_mut().poll(&mut cx) {
+        Poll::Pending => read.request.get().offset as f64,
+        Poll::Ready(Err(error)) => -2. - error as i32 as f64,
+        Poll::Ready(Ok(mut output)) => {
+            let mut result = Request::default();
+            if let Some(out) = &mut output {
+                (result.buffer, result.len) = out.buffer();
+            }
+            read.output = output;
+            read.request.set(result);
+            -1.
+        }
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn read_length(read: &Read) -> usize {
-    read.len
+    read.request.get().len
 }
 
 #[no_mangle]
 pub extern "C" fn read_is_payload(read: &Read) -> bool {
-    matches!(read.cursor.current(), Some(ReadStep::Data(_)))
+    read.request.get().payload
 }
 
 // Null indicates a prefetch request. Only a completed contiguous read exposes output.
 #[no_mangle]
 pub extern "C" fn read_buffer(read: &mut Read) -> *mut u8 {
-    match read.cursor.current() {
-        None => read.output.as_mut_ptr().cast(),
-        Some(ReadStep::Data(_)) if read.prefetch => ptr::null_mut(),
-        Some(_) => read.input.as_mut_ptr(),
-    }
+    read.request.get().buffer
 }
 
 /// # Safety
