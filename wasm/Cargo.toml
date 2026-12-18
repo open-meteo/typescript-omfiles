@@ -1,0 +1,18 @@
+[package]
+name = "omfiles-reader-wasm"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "om_file_format"
+crate-type = ["cdylib"]
+path = "reader.rs"
+
+[dependencies]
+om-file-format-core = { path = "om-file-format-core", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = "symbols"

@@ -1,5 +1,5 @@
 import { vi, describe, beforeAll, afterEach, it, expect, beforeEach } from "vitest";
-import { initWasm, WasmModule } from "../lib/wasm";
+import { initWasm } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
 import { runInNewContext } from "node:vm";
@@ -11,18 +11,17 @@ import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
 
 describe("OmFileReader", () => {
   let reader: OmFileReader;
-  let wasm: WasmModule;
   let backend: OmFileReaderBackend;
 
   // Initialize WASM and load test file before all tests
   beforeAll(async () => {
-    wasm = await initWasm();
+    await initWasm();
   });
 
   beforeEach(() => {
     const testFilePath = path.join(__dirname, "../../test-data/read_test.om");
     backend = new FileBackendNode(testFilePath);
-    reader = new OmFileReader(backend, wasm);
+    reader = new OmFileReader(backend);
   });
 
   afterEach(async () => {
@@ -65,6 +64,25 @@ describe("OmFileReader", () => {
     expect(collect).toHaveBeenCalled();
   });
 
+  it("rejects truncated child metadata", async () => {
+    await reader.initialize();
+    await expect(reader.initChildFromOffsetSize({ offset: 0, size: 1 })).rejects.toThrow(/metadata/);
+  });
+
+  it("rejects incomplete backend reads", async () => {
+    await reader.initialize();
+    vi.spyOn(backend, "getBytes").mockResolvedValueOnce(new Uint8Array(0));
+    await expect(
+      reader.read({
+        type: OmDataType.FloatArray,
+        ranges: [
+          { start: 0, end: 1 },
+          { start: 0, end: 1 },
+        ],
+      })
+    ).rejects.toThrow(/incomplete file range/);
+  });
+
   it("should successfully initialize a reader", async () => {
     await expect(reader.initialize()).resolves.not.toThrow();
   });
@@ -80,44 +98,41 @@ describe("OmFileReader", () => {
     expect(reader.getName()).toBe("data");
   });
 
-  // Test getting name - this exercises the string handling
-  it("should get the variable name if available", async () => {
-    await reader.initialize();
-    const name = reader.getName();
-    console.log("Variable name:", name);
-    // The name could be null if not set in file, so we just verify the API
-    expect(typeof name === "string").toBe(true);
+  it("reads legacy metadata without a V3 trailer", async () => {
+    const bytes = new Uint8Array(40);
+    bytes.set([0x4f, 0x4d, 2, CompressionType.FpxXor2d]);
+    const view = new DataView(bytes.buffer);
+    view.setFloat32(4, 2.5, true);
+    [7n, 9n, 3n, 4n].forEach((n, i) => view.setBigUint64(8 + i * 8, n, true));
+    const legacy = await OmFileReader.create(new FileBackendNode(bytes));
+    try {
+      expect(legacy.getName()).toBeNull();
+      expect(legacy.dataType()).toBe(OmDataType.FloatArray);
+      expect(legacy.compression()).toBe(CompressionType.FpxXor2d);
+      expect(legacy.getDimensions()).toEqual([7, 9]);
+      expect(legacy.getChunkDimensions()).toEqual([3, 4]);
+      expect(legacy.scaleFactor()).toBe(2.5);
+      expect(legacy.addOffset()).toBe(0);
+      expect(legacy.numberOfChildren()).toBe(0);
+    } finally {
+      legacy.dispose();
+    }
   });
 
-  // Test getting dimensions
-  it("should correctly report dimensions", async () => {
+  it("keeps dimensions intact across name and chunk lookups", async () => {
     await reader.initialize();
-    const dimensions = reader.getDimensions();
-
-    expect(dimensions).toStrictEqual([5, 5]);
+    expect(reader.getDimensions()).toEqual([5, 5]);
+    expect(reader.getName()).toBe("data");
+    expect(reader.getChunkDimensions()).toEqual([2, 2]);
+    expect(reader.getDimensions()).toEqual([5, 5]);
   });
 
-  // Test getting name does not interfere with other metadata
-  it("should correctly report dimensions after call to getName", async () => {
+  it("isolates cached dimensions from callers and clears them on disposal", async () => {
     await reader.initialize();
-    const dimensions = reader.getDimensions();
-    const name = reader.getName();
-    expect(name).toBe("data");
-    const dimensions2 = reader.getDimensions();
-
-    expect(dimensions).toStrictEqual([5, 5]);
-    expect(dimensions2).toStrictEqual([5, 5]);
-  });
-
-  // Test getting chunk dimensions
-  it("should correctly report chunk dimensions", async () => {
-    await reader.initialize();
-    const chunks = reader.getChunkDimensions();
-
-    expect(chunks).toStrictEqual([2, 2]);
-    // Chunk dimensions array length should match file dimensions
-    const dims = reader.getDimensions();
-    expect(chunks.length).toBe(dims.length);
+    reader.getDimensions()[0] = 1;
+    expect(reader.getDimensions()).toEqual([5, 5]);
+    reader.dispose();
+    expect(() => reader.getDimensions()).toThrow("Reader not initialized");
   });
 
   // Test data type and compression
@@ -219,17 +234,16 @@ describe("OmFileReader", () => {
 
 describe("OmFileReader hierarchical file navigation", () => {
   let reader: OmFileReader;
-  let wasm: WasmModule;
   let backend: OmFileReaderBackend;
 
   beforeAll(async () => {
-    wasm = await initWasm();
+    await initWasm();
   });
 
   beforeEach(async () => {
     const testFilePath = path.join(__dirname, "../../test-data/hierarchical.om");
     backend = new FileBackendNode(testFilePath);
-    reader = new OmFileReader(backend, wasm);
+    reader = new OmFileReader(backend);
     await reader.initialize();
   });
 

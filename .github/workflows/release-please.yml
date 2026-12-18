@@ -37,5 +37,6 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - run: npm ci
+      - run: rustup target add wasm32-unknown-unknown
       - run: npm run build
-      - run: npm run publish:all
+      - run: npm publish --access public
