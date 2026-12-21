@@ -1,8 +1,9 @@
 import type { BlockFetch } from "./BlockCache";
 import type { OmFileReaderBackend } from "./backends/OmFileReaderBackend";
+import type { Schedule } from "./FetchLimiter";
 import { throwIfAborted } from "./utils";
 
-type Schedule = (fetch: BlockFetch, signal: AbortSignal) => Promise<Uint8Array>;
+const immediate: Schedule = (fetch, signal) => fetch(signal);
 
 interface Miss {
   start: number;
@@ -15,12 +16,13 @@ interface Miss {
 /** One read or prefetch task. Only calls made by the cache on actual misses enter the batch. */
 export class BlockBatch {
   private readonly lookups: Promise<unknown>[] = [];
-  private schedule: Schedule = (fetch, signal) => fetch(signal);
+  private schedule: Schedule = immediate;
   private pending: Miss[] = [];
 
   constructor(
     private readonly backend: OmFileReaderBackend,
-    private readonly ioSizeMax: number
+    private readonly ioSizeMax: number,
+    private readonly schedulePrefetch: Schedule = immediate
   ) {}
 
   /** Browser cache lookups must finish before grouping misses. The concurrency limit applies to merged requests. */
@@ -70,7 +72,11 @@ export class BlockBatch {
     try {
       cancel();
       throwIfAborted(controller.signal);
-      const bytes = await this.schedule((signal) => this.backend.getBytes(start, size, signal), controller.signal);
+      // Acquire the per-read slot first so queued reads never hold a browser-wide slot.
+      const bytes = await this.schedulePrefetch(
+        (signal) => this.schedule((fetchSignal) => this.backend.getBytes(start, size, fetchSignal), signal),
+        controller.signal
+      );
       if (bytes.length !== size) throw new Error("Incomplete block range");
       for (const block of blocks) {
         // Copy each block so evicting its neighbours releases their storage, even for Node Buffers.

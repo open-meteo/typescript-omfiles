@@ -570,7 +570,7 @@ export class OmFileReader {
 
     const allTasks =
       ranges.length && this.backend.collectPrefetchRanges
-        ? await this.backend.collectPrefetchRanges(ranges, signal, ioSizeMax)
+        ? await this.backend.collectPrefetchRanges(ranges, signal, ioSizeMax, concurrency)
         : individualTasks;
     if (allTasks.length > 0) {
       await runLimited(allTasks, concurrency, signal);

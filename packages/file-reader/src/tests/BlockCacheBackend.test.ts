@@ -162,6 +162,23 @@ describe("BlockCacheBackend – shared block fetches", () => {
     await expect(retry).resolves.toHaveLength(48);
   });
 
+  it("skips a queued prefetch after cancellation while a shared download finishes", async () => {
+    const { backend, cached } = makeBackend();
+    const controller = new AbortController();
+    const tasks = await cached.collectPrefetchRanges([{ offset: 0, size: 64 }], controller.signal, 32, 1);
+    const prefetch = Promise.all(tasks.map((task) => task()));
+    await flushMicrotasks();
+    expect(backend.calls).toHaveLength(1);
+    const shared = cached.getBytes(0, 16);
+    controller.abort();
+    await prefetch;
+    expect(backend.calls[0].signal?.aborted).toBe(false);
+    backend.calls[0].resolve(new Uint8Array(32));
+    await shared;
+    await flushMicrotasks();
+    expect(backend.calls).toHaveLength(1);
+  });
+
   it("does not cache a truncated range", async () => {
     const { backend, cached } = makeBackend();
     const read = cached.getBytes(0, 32);

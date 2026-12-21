@@ -99,6 +99,40 @@ describe("BrowserBlockCache", () => {
     await smaller.clear();
   });
 
+  it.each([
+    [1, 10],
+    [2, 10],
+    [4, 2],
+  ])(
+    "limits fragmented prefetch across batches to %i requests with a browser limit of %i",
+    async (concurrency, maxConcurrentFetches) => {
+      const data = Uint8Array.from({ length: 256 }, (_, i) => i);
+      const backend = new FileBackend(data);
+      const seed = new BrowserBlockCache({ blockSize: 16 });
+      const first = BlockCacheBackend.withStringKeys(backend, seed, "file");
+      for (let offset = 16; offset < data.length; offset += 32) await first.getBytes(offset, 16);
+
+      // Reopen with cold memory. Each of the two planned ranges splits into four downloads.
+      cache = new BrowserBlockCache({ blockSize: 16, maxConcurrentFetches });
+      const reader = BlockCacheBackend.withStringKeys(backend, cache, "file");
+      const tasks = await reader.collectPrefetchRanges([{ offset: 0, size: data.length }], undefined, 128, concurrency);
+      expect(tasks).toHaveLength(2);
+      let active = 0;
+      let peak = 0;
+      const fetch = vi.spyOn(backend, "getBytes").mockImplementation(async (offset, size) => {
+        peak = Math.max(peak, ++active);
+        await flush();
+        active--;
+        return data.slice(offset, offset + size);
+      });
+      await Promise.all(tasks.map((task) => task()));
+      expect(fetch).toHaveBeenCalledTimes(8);
+      expect(peak).toBe(Math.min(concurrency, maxConcurrentFetches));
+      expect(await reader.getBytes(0, data.length)).toEqual(data);
+      await seed.clear();
+    }
+  );
+
   it("skips a cancelled download waiting for a fetch slot", async () => {
     cache = new BrowserBlockCache({ maxConcurrentFetches: 1 });
     const { fetch, calls } = controlledFetch();

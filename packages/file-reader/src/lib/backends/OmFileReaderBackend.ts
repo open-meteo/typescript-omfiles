@@ -32,7 +32,8 @@ export interface OmFileReaderBackend {
   collectPrefetchRanges?(
     ranges: OffsetSize[],
     signal?: AbortSignal,
-    ioSizeMax?: number
+    ioSizeMax?: number,
+    concurrency?: number
   ): Promise<(() => Promise<void>)[]>;
 
   /**

@@ -43,12 +43,13 @@ describe("OmFileReader", () => {
         { start: 0, end: 5 },
         { start: 0, end: 5 },
       ],
+      prefetchConcurrency: 2,
       ioSizeMax: 1n,
       ioSizeMerge: 0n,
     };
     const expected = Float32Array.from({ length: 25 }, (_, i) => i);
     expect(await reader.read(options)).toEqual(expected);
-    expect(collect).toHaveBeenCalled();
+    expect(collect.mock.lastCall?.[3]).toBe(2);
     expect(prefetch).toHaveBeenCalled();
     expect(new Set(prefetch.mock.calls.map(([key]) => key)).size).toBe(prefetch.mock.calls.length);
 
@@ -62,7 +63,7 @@ describe("OmFileReader", () => {
     expect(await reader.read({ ...options, prefetch: false })).toEqual(expected);
     expect(collect).not.toHaveBeenCalled();
     await reader.readPrefetch(options);
-    expect(collect).toHaveBeenCalled();
+    expect(collect.mock.lastCall?.[3]).toBe(2);
   });
 
   it("uses the same I/O limit for decoder reads and cache misses with and without prefetch", async () => {

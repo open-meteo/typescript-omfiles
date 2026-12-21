@@ -1,4 +1,5 @@
 import { BlockCache, BlockFetch, DEFAULT_BLOCK_SIZE } from "./BlockCache";
+import { createFetchLimiter, type Schedule } from "./FetchLimiter";
 import { InflightFetches } from "./InflightFetches";
 import { throwIfAborted } from "./utils";
 
@@ -72,12 +73,7 @@ export class BrowserBlockCache implements BlockCache<string> {
   /** Cached reference to the opened Cache object */
   private cachePromise: Promise<Cache> | null = null;
 
-  /** Maximum concurrent fetch operations */
-  private readonly maxConcurrentFetches: number;
-  /** Currently active fetch count */
-  private activeFetches = 0;
-  /** Queue of pending fetch operations */
-  private readonly fetchQueue: (() => void)[] = [];
+  private readonly limitedFetch: Schedule;
 
   constructor(options: BrowserBlockCacheOptions = {}) {
     // Guard early to make misuse in SSR or non-Cache environments immediate and clear
@@ -91,7 +87,7 @@ export class BrowserBlockCache implements BlockCache<string> {
     this.memCacheTtlMs = options.memCacheTtlMs ?? 1000;
     this.maxBytes = options.maxBytes ?? 1024 * 1024 * 1024; // 1GB default
     this.evictionFraction = options.evictionFraction ?? 0.1;
-    this.maxConcurrentFetches = options.maxConcurrentFetches ?? 10;
+    this.limitedFetch = createFetchLimiter(options.maxConcurrentFetches ?? 10);
   }
 
   has(key: string, refresh = false): boolean {
@@ -124,46 +120,6 @@ export class BrowserBlockCache implements BlockCache<string> {
     const encodedKey = encodeURIComponent(key);
     // A block index refers to different bytes for each block size.
     return `https://omfiles.local/cache/${this._blockSize}/${encodedKey}`;
-  }
-
-  /**
-   * Acquires a fetch slot. Resolves when a slot is available.
-   */
-  private acquireFetchSlot(): Promise<void> {
-    if (this.activeFetches < this.maxConcurrentFetches) {
-      this.activeFetches++;
-      return Promise.resolve();
-    }
-
-    return new Promise<void>((resolve) => {
-      this.fetchQueue.push(resolve);
-    });
-  }
-
-  /**
-   * Releases a fetch slot and processes the next queued request.
-   */
-  private releaseFetchSlot(): void {
-    const next = this.fetchQueue.shift();
-    if (next) {
-      // Don't decrement, just hand off to the next waiter
-      next();
-    } else {
-      this.activeFetches--;
-    }
-  }
-
-  /**
-   * Executes a fetch function with concurrency limiting.
-   */
-  private async limitedFetch(fetchFn: BlockFetch, signal: AbortSignal): Promise<Uint8Array> {
-    await this.acquireFetchSlot();
-    try {
-      throwIfAborted(signal);
-      return await fetchFn(signal);
-    } finally {
-      this.releaseFetchSlot();
-    }
   }
 
   /** Opens the cache once and reuses the reference */
@@ -297,7 +253,7 @@ export class BrowserBlockCache implements BlockCache<string> {
       async (fetchSignal) => {
         const cachePromise = this.getCache();
         const lookup = cachePromise.then((cache) => cache?.match(url));
-        fetchFn.batch?.prepare(lookup, this.limitedFetch.bind(this));
+        fetchFn.batch?.prepare(lookup, this.limitedFetch);
         const cached = await lookup;
         if (cached) {
           const data = new Uint8Array(await cached.arrayBuffer());
