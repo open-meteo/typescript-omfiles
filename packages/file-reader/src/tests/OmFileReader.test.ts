@@ -4,6 +4,7 @@ import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
 import { runInNewContext } from "node:vm";
 import { CompressionType, OmDataType, Range, TypedArray } from "../lib/types";
+import { FileBackend } from "../lib/backends/FileBackend";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
 import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
 import { LruBlockCache } from "../lib/BlockCache";
@@ -28,6 +29,14 @@ describe("OmFileReader", () => {
   afterEach(async () => {
     reader.dispose();
     await backend.close();
+  });
+
+  it.each([FileBackend, FileBackendNode])("borrows a range within a supplied byte view (%#)", (Backend) => {
+    const bytes = Uint8Array.of(0, 1, 2, 3, 4);
+    const file = new Backend(bytes.subarray(1, 4));
+    const range = file.getCachedBytes(1, 2);
+    expect(range).toEqual(Uint8Array.of(2, 3));
+    expect(range?.buffer).toBe(bytes.buffer);
   });
 
   it("reads a resident index and payload without asynchronous requests", async () => {

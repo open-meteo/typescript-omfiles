@@ -28,6 +28,10 @@ export class FileBackend implements OmFileReaderBackend {
     return Promise.resolve(this.fileSize);
   }
 
+  getCachedBytes(offset: number, size: number): Uint8Array | undefined {
+    return this.memory?.subarray(offset, offset + size);
+  }
+
   async getBytes(offset: number, size: number): Promise<Uint8Array> {
     if (this.memory) {
       return this.memory.slice(offset, offset + size);
