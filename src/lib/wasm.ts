@@ -1,4 +1,4 @@
-import { loadBinary } from "@openmeteo/file-format-wasm";
+import { loadBinary } from "./load";
 
 export interface WasmModule {
   readonly bytes: Uint8Array;
@@ -34,15 +34,9 @@ export interface WasmModule {
 }
 
 export async function createWasm(): Promise<WasmModule> {
-  const binary = await loadBinary();
+  const binary = await loadBinary(new URL("../../dist/om_file_format.wasm", import.meta.url));
   const { instance } = await WebAssembly.instantiate(binary);
-  const memory = instance.exports.memory as WebAssembly.Memory;
-  // The standalone package also exposes the pointer API. Keep it outside the reader.
-  const functions = Object.fromEntries(
-    Object.entries(instance.exports).filter(([name]) =>
-      /^(variable_|read_|legacy_header_size$|trailer_size$)/.test(name)
-    )
-  );
+  const { memory, ...functions } = instance.exports as WebAssembly.Exports & { memory: WebAssembly.Memory };
   let bytes = new Uint8Array(memory.buffer);
   let view = new DataView(memory.buffer);
 

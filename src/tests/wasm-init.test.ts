@@ -3,9 +3,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { loadBinary } = vi.hoisted(() => ({ loadBinary: vi.fn() }));
 
-vi.mock("@openmeteo/file-format-wasm", () => ({ loadBinary }));
+vi.mock("../lib/load", () => ({ loadBinary }));
 
-const bytes = await readFile(new URL("../../../file-format-wasm/dist/om_file_format.wasm", import.meta.url));
+const bytes = await readFile(new URL("../../dist/om_file_format.wasm", import.meta.url));
 
 describe("WASM initialization caching", () => {
   beforeEach(() => {

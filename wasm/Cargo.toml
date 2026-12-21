@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 path = "reader.rs"
 
 [dependencies]
-om-file-format-core = { path = "om-file-format-core" }
+om-file-format-core = { path = "om-file-format-core", default-features = false }
 
 [profile.release]
 codegen-units = 1
