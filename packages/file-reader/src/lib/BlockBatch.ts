@@ -46,8 +46,24 @@ export class BlockBatch {
     this.dispatch(misses);
   }
 
+  /** Input is sorted by file offset. Cancelled blocks break contiguous runs. */
   private dispatch(misses: Miss[]) {
-    for (const blocks of groupMisses(misses, this.ioSizeMax)) void this.download(blocks);
+    const limit = this.ioSizeMax;
+    for (let i = 0; i < misses.length;) {
+      const first = i++;
+      if (misses[first].signal.aborted) {
+        misses[first].reject(misses[first].signal.reason);
+        continue;
+      }
+      while (
+        i < misses.length &&
+        !misses[i].signal.aborted &&
+        misses[i].start === misses[i - 1].end &&
+        misses[i].end - misses[first].start <= limit
+      )
+        i++;
+      void this.download(misses.slice(first, i));
+    }
   }
 
   private async download(blocks: Miss[]) {
@@ -74,25 +90,6 @@ export class BlockBatch {
     } finally {
       for (const block of blocks) block.signal.removeEventListener("abort", cancel);
     }
-  }
-}
-
-/** Input is sorted by file offset. Cancelled blocks break contiguous runs. */
-function* groupMisses(misses: Miss[], limit: number) {
-  for (let i = 0; i < misses.length;) {
-    const first = i++;
-    if (misses[first].signal.aborted) {
-      misses[first].reject(misses[first].signal.reason);
-      continue;
-    }
-    while (
-      i < misses.length &&
-      !misses[i].signal.aborted &&
-      misses[i].start === misses[i - 1].end &&
-      misses[i].end - misses[first].start <= limit
-    )
-      i++;
-    yield misses.slice(first, i);
   }
 }
 
