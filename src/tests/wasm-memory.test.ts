@@ -164,11 +164,13 @@ describe("WASM memory", () => {
   });
 
   it("restores original bounds for delayed prefetch after another read reuses the variable", async () => {
-    const backend = BlockCacheBackend.withBigIntKeys(new FileBackendNode(fixture), new LruBlockCache(16), 0n);
+    const cache = new LruBlockCache(16);
+    const backend = BlockCacheBackend.withBigIntKeys(new FileBackendNode(fixture), cache, 0n);
     const tracked = trackAllocations(wasm);
     const reader = new OmFileReader(backend);
     try {
       await reader.initialize();
+      cache.clear(); // Force the first read to await the index before prefetch.
       const ends: number[] = [];
       tracked.wasm.variable_range = (handle, axis, start, end) => {
         if (axis === 0) ends.push(end);

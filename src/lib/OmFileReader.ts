@@ -1,4 +1,4 @@
-import type { OmFileReaderBackend, ReadIoOptions } from "./backends/OmFileReaderBackend";
+import type { OmFileReaderBackend } from "./backends/OmFileReaderBackend";
 import {
   OffsetSize,
   OmDataType,
@@ -28,6 +28,23 @@ const arrayTypes = {
   [OmDataType.FloatArray]: Float32Array,
   [OmDataType.DoubleArray]: Float64Array,
 };
+
+function validateRange(offset: number, size: number): void {
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    !Number.isSafeInteger(size) ||
+    size < 0 ||
+    !Number.isSafeInteger(offset + size)
+  ) {
+    throw new RangeError("Invalid file range");
+  }
+}
+
+function exactBytes(data: Uint8Array, size: number): Uint8Array {
+  if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
+  return data;
+}
 
 interface ChildLocation extends OffsetSize {
   pending?: Promise<Uint8Array>;
@@ -410,6 +427,11 @@ export class OmFileReader {
     if (handle === 0) throw new Error("Failed to allocate read handle");
     if (handle < 0) throw new Error(`Failed to allocate or initialize read operation (error code ${-handle})`);
     try {
+      // A fully resident read can finish without awaiting I/O. Allow immediate cancellation.
+      if (signal && this.backend.getCachedBytes) {
+        await Promise.resolve();
+        throwIfAborted(signal);
+      }
       for (;;) {
         const offset = read.read_next(handle);
         if (offset < -1) throw new Error(`Read failed: error code ${-2 - offset}`);
@@ -423,9 +445,12 @@ export class OmFileReader {
           break;
         }
         if (ptr) {
+          validateRange(offset, size);
+          const cached = this.backend.getCachedBytes?.(offset, size);
           // Start parallel prefetch only on the first payload miss. A read owns
           // its plan and can finish even if the reader was replaced during I/O.
           if (
+            !cached &&
             warm &&
             this.#current === variable &&
             read.read_is_payload(handle) &&
@@ -441,8 +466,8 @@ export class OmFileReader {
             warm = undefined;
             throwIfAborted(signal);
           }
-          const data = await this.getBytes(offset, size, io);
-          this.#wasm.bytes.set(data, ptr);
+          const data = cached ?? (await this.backend.getBytes(offset, size, signal, io.ioSizeMax));
+          read.bytes.set(exactBytes(data, size), ptr);
         } else {
           if (size) pending.push({ offset, size });
         }
@@ -457,19 +482,9 @@ export class OmFileReader {
     }
   }
 
-  private async getBytes(offset: number, size: number, io?: ReadIoOptions): Promise<Uint8Array> {
-    if (
-      !Number.isSafeInteger(offset) ||
-      offset < 0 ||
-      !Number.isSafeInteger(size) ||
-      size < 0 ||
-      !Number.isSafeInteger(offset + size)
-    ) {
-      throw new RangeError("Invalid file range");
-    }
-    const data = await this.backend.getBytes(offset, size, io?.signal, io?.ioSizeMax);
-    if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
-    return data;
+  private async getBytes(offset: number, size: number): Promise<Uint8Array> {
+    validateRange(offset, size);
+    return exactBytes(await this.backend.getBytes(offset, size), size);
   }
 
   dispose(): void {

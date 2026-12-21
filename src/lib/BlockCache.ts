@@ -30,6 +30,9 @@ export interface BlockCache<K = bigint> {
   /** Check memory residency. Prefetch also refreshes the eviction order on a hit. */
   has?(key: K, refresh?: boolean): boolean;
 
+  /** Borrow a resident block and refresh its eviction order without starting I/O. */
+  getCached?(key: K): Uint8Array | undefined;
+
   /** Returns the block size used by the cache. */
   blockSize(): number;
 
@@ -76,7 +79,7 @@ export class LruBlockCache implements BlockCache {
     return refresh ? this.getCached(key) !== undefined : this.cache.has(key);
   }
 
-  private getCached(key: bigint): Uint8Array | undefined {
+  getCached(key: bigint): Uint8Array | undefined {
     const cached = this.cache.get(key);
     if (cached) {
       this.cache.delete(key);

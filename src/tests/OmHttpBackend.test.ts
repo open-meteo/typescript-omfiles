@@ -3,6 +3,8 @@ import fs from "fs";
 import path from "path";
 import { initWasm } from "../lib/wasm";
 import { OmHttpBackend, OmHttpBackendPool } from "../lib/backends/OmHttpBackend";
+import { BrowserBlockCache } from "../lib/BrowserBlockCache";
+import { mockCacheStorage } from "./mockCacheStorage";
 import { LruBlockCache } from "../lib/BlockCache";
 import { OmDataType, Range } from "../lib/types";
 
@@ -121,10 +123,12 @@ describe("OmHttpBackendPool", () => {
     vi.unstubAllGlobals();
   });
 
-  it("reuses the memoized backend, so repeated reads issue only one HEAD request", async () => {
+  it.each(["bigint", "string"])("reuses the HTTP file size across reads with %s keys", async (kind) => {
     const fetchMock = stubFetchWithTestFile();
     const pool = new OmHttpBackendPool({ backendOptions: { eTagValidation: false } });
-    const cache = new LruBlockCache(1024, 16);
+    mockCacheStorage();
+    const cache = kind === "bigint" ? new LruBlockCache(1024, 16) : new BrowserBlockCache({ blockSize: 1024 });
+    const size = vi.spyOn(cache, "size");
     const url = "https://example.com/read_test.om";
 
     const first = await pool.withReader(url, cache, (reader) => reader.read(READ_OPTIONS));
@@ -133,6 +137,8 @@ describe("OmHttpBackendPool", () => {
     expect(first).toStrictEqual(new Float32Array([0, 1, 5, 6]));
     expect(second).toStrictEqual(new Float32Array([0, 1, 5, 6]));
     expect(headCount(fetchMock)).toBe(1);
+    expect(size).not.toHaveBeenCalled();
+    await cache.clear();
   });
 
   it("shares one HEAD request across concurrent reads of the same URL", async () => {

@@ -12,18 +12,20 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
   private readonly cache: BlockCache<K>;
   private readonly baseKey: K;
   private readonly keyBuilder: (baseKey: K, blockIdx: number) => K;
-  private cachedCount: number | null = null;
+  private cachedCount: number | null;
 
   constructor(
     backend: OmFileReaderBackend,
     cache: BlockCache<K>,
     baseKey: K,
-    keyBuilder: (baseKey: K, blockIdx: number) => K
+    keyBuilder: (baseKey: K, blockIdx: number) => K,
+    fileSize: number | null = null
   ) {
     this.backend = backend;
     this.cache = cache;
     this.baseKey = baseKey;
     this.keyBuilder = keyBuilder;
+    this.cachedCount = fileSize;
   }
 
   /**
@@ -32,9 +34,10 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
   static withBigIntKeys(
     backend: OmFileReaderBackend,
     cache: BlockCache<bigint>,
-    baseKey: bigint
+    baseKey: bigint,
+    fileSize?: number
   ): BlockCacheBackend<bigint> {
-    return new BlockCacheBackend(backend, cache, baseKey, (base, blockIdx) => base + BigInt(blockIdx));
+    return new BlockCacheBackend(backend, cache, baseKey, (base, blockIdx) => base + BigInt(blockIdx), fileSize);
   }
 
   /**
@@ -43,9 +46,10 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
   static withStringKeys(
     backend: OmFileReaderBackend,
     cache: BlockCache<string>,
-    baseKey: string
+    baseKey: string,
+    fileSize?: number
   ): BlockCacheBackend<string> {
-    return new BlockCacheBackend(backend, cache, baseKey, (base, blockIdx) => `${base}/block/${blockIdx}`);
+    return new BlockCacheBackend(backend, cache, baseKey, (base, blockIdx) => `${base}/block/${blockIdx}`, fileSize);
   }
 
   /**
@@ -142,6 +146,17 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
 
     await Promise.all(promises);
     return output;
+  }
+
+  getCachedBytes(offset: number, size: number): Uint8Array | undefined {
+    const fileSize = this.cachedCount;
+    if (fileSize === null || !this.cache.getCached || offset < 0 || size <= 0 || offset + size > fileSize) return;
+    const { first, last } = this.blockIndices(offset, size, fileSize);
+    if (first !== last) return;
+    const block = this.cache.getCached(this.getBlockKey(first));
+    if (!block) return;
+    const { start } = this.getBlockRange(first, fileSize);
+    return block.subarray(offset - start, offset - start + size);
   }
 
   isCached(offset: number, size: number): boolean {
