@@ -96,8 +96,6 @@ cannot issue all its storage requests at once.
 For small spatial views, try `new LruBlockCache(16 * 1024, 1024)` or
 `new BrowserBlockCache({ blockSize: 16 * 1024 })`. Smaller blocks can reduce
 unused bytes at the cost of more requests and persistent cache entries.
-Browser cache keys include the block size, so existing entries from earlier
-versions will be cold on upgrade.
 
 ### Node.js: Reading from a Local File
 
