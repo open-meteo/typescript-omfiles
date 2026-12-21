@@ -37,6 +37,9 @@ export interface BrowserBlockCacheOptions {
   /** When evicting, remove this fraction of maxBytes to avoid frequent evictions. Default: 0.1 */
   evictionFraction?: number;
 
+  /** Maximum concurrent network requests across the cache. Must be a positive integer. Defaults to 10.
+   * Browser storage lookups have a separate concurrency limit.
+   */
   maxConcurrentFetches?: number;
 }
 

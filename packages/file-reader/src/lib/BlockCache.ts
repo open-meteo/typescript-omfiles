@@ -57,6 +57,7 @@ export class LruBlockCache implements BlockCache {
   private readonly cache = new Map<bigint, Uint8Array>();
   private readonly inflight = new InflightFetches<bigint>();
 
+  /** @param maxBlocks Defaults to the number of blocks that fit in 16 MiB, with a minimum of one. */
   constructor(
     blockSize: number = DEFAULT_BLOCK_SIZE,
     maxBlocks = Math.max(1, Math.floor((16 * 1024 * 1024) / blockSize))

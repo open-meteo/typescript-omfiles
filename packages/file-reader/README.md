@@ -58,7 +58,6 @@ fileInput.addEventListener("change", async (event) => {
 ```typescript
 import { OmHttpBackend, BrowserBlockCache, OmDataType } from "@openmeteo/file-reader";
 
-// Create a BrowserBlockCache (defaults: 32 KiB blocks, 1GB persistent cache)
 const cache = new BrowserBlockCache({
   cacheName: "my-om-cache",
   blockSize: 32 * 1024,
@@ -81,21 +80,10 @@ const arr = await reader.read({ type: OmDataType.FloatArray, ranges });
 console.log(arr);
 ```
 
-The `ioSizeMax` option on `read`, `readInto` and `readPrefetch` limits both
-decoder reads and the size of merged cache requests. It defaults to 1 MiB
-(`1048576n`). Individual chunks and cache blocks are never split, so a smaller
-limit still allows one chunk or block per request. The reader caches each block
-separately and only merges adjacent misses.
-Both caches default to 32 KiB blocks. The in-memory LRU budgets 16 MiB
-when the block count is omitted, with room for at least one block. Pass an
-explicit count to keep a fixed number of blocks when changing block size.
-Use positive integers for `prefetchConcurrency` and `maxConcurrentFetches`.
-The browser cache separately bounds persistent lookups so a large prefetch
-cannot issue all its storage requests at once.
-
-For small spatial views, try `new LruBlockCache(16 * 1024, 1024)` or
-`new BrowserBlockCache({ blockSize: 16 * 1024 })`. Smaller blocks can reduce
-unused bytes at the cost of more requests and persistent cache entries.
+The reader fetches adjacent missing blocks together and caches each block
+separately. By default, it groups up to 1 MiB (`ioSizeMax`) per request using
+32 KiB blocks. Smaller blocks can reduce unused downloads for small map views
+but may increase the number of requests.
 
 ### Node.js: Reading from a Local File
 
