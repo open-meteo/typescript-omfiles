@@ -24,5 +24,7 @@ jobs:
 
       - run: npm ci
       - run: npm run lint
+      - run: rustup target add wasm32-unknown-unknown
       - run: npm run build
+      - run: node --test packages/file-format-wasm/runtime.test.js
       - run: npm test

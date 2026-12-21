@@ -9,32 +9,20 @@
   },
   "type": "module",
   "exports": {
-    "import": {
-      "node": {
-        "default": "./dist/om_file_format.node.js"
-      },
-      "default": {
-        "default": "./dist/om_file_format.web.js"
-      }
-    },
-    "require": {
-      "node": {
-        "default": "./dist/om_file_format.node.js"
-      },
-      "default": {
-        "default": "./dist/om_file_format.web.js"
-      }
-    }
+    "node": "./node.js",
+    "default": "./browser.js"
   },
   "files": [
-    "dist/om_file_format.node.js",
-    "dist/om_file_format.node.wasm",
-    "dist/om_file_format.web.js",
-    "dist/om_file_format.web.wasm"
+    "node.js",
+    "browser.js",
+    "runtime.js",
+    "dist/om_file_format.wasm",
+    "dist/LICENSE.om-file-format-core"
   ],
   "scripts": {
-    "build": "sudo docker run --rm -v $(pwd):/src -u $(id -u):$(id -g) emscripten/emsdk:4.0.12 make -C /src",
-    "clean": "rm -rf dist"
+    "build": "cd ../../wasm && cargo rustc --frozen --release -- -Clink-arg=--compress-relocations",
+    "clean": "rm -rf dist",
+    "postbuild": "mkdir -p dist && cp ../../wasm/target/wasm32-unknown-unknown/release/om_file_format.wasm dist/ && cp ../../wasm/om-file-format-core/LICENSE dist/LICENSE.om-file-format-core"
   },
   "keywords": [
     "file-format",

@@ -1,53 +1,20 @@
-# Open-Meteo File-Format-Wasm
+# @openmeteo/file-format-wasm
 
-WebAssembly bindings for the [Open-Meteo File Format](https://github.com/open-meteo/om-file-format/).
+Low-level OM reader bindings built from the Rust OM core. Requires WebAssembly SIMD.
 
-## Overview
+```js
+import createModule from "@openmeteo/file-format-wasm";
 
-This package provides WebAssembly bindings to the OmFileFormat C library, enabling efficient reading of OmFile data in web browsers and Node.js environments. It is designed to be used by the `@openmeteo/file-reader` package, but can also be used independently.
-
-## Features
-
-- Direct WebAssembly bindings to the C implementation of OmFileFormat
-- High-performance data access
-- ES module format
-- Browser and Node.js compatibility
-
-## Installation
-
-```bash
-npm install @openmeteo/file-format-wasm
+const om = await createModule();
+const size = om._om_header_size();
 ```
 
-## Usage
-
-```javascript
-import { OmFileFormat } from "@openmeteo/file-format-wasm";
-
-// Initialize the WASM module
-const module = await OmFileFormat.default();
-
-// Use the raw WASM functions
-const headerSize = module._om_header_size();
-```
-
-## Building from Source
-
-### Prerequisites
-
-- Docker (for building the WebAssembly component)
-
-### Build Steps
-
-```bash
-# Clone the repository
-git clone --recursive https://github.com/open-meteo/typescript-omfiles.git
-
-# Build using Docker
-docker pull emscripten/emsdk
-npm run build:wasm
-```
+The factory accepts `wasmBinary`, `locateFile` and `onRuntimeInitialized`.
+Each instance owns its memory. Pair each successful `_malloc` with `_free` on
+the same instance. Read `HEAPU8` again after allocations that may grow memory.
+The pointer-based API requires complete, validated records and correctly sized
+buffers. For file access and typed array reads use `@openmeteo/file-reader`.
 
 ## License
 
-This code depends on [TurboPFor](https://github.com/powturbo/TurboPFor-Integer-Compression) and [open-meteo](https://github.com/open-meteo/open-meteo) code; their license restrictions apply.
+GPL-2.0-only

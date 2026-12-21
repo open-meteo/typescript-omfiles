@@ -12,7 +12,7 @@ export interface WasmModule {
   om_header_type(ptr: number): number;
   om_trailer_size(): number;
   om_trailer_read(trailerPtr: number, offsetPtr: number, sizePtr: number): boolean;
-  om_variable_init(dataPtr: number): number;
+  om_variable_init(dataPtr: number, size?: number): number;
   om_variable_get_type(variable: number): number;
   om_variable_get_compression(variable: number): number;
   om_variable_get_scale_factor(variable: number): number;
