@@ -86,8 +86,12 @@ decoder reads and the size of merged cache requests. It defaults to 1 MiB
 (`1048576n`). Individual chunks and cache blocks are never split, so a smaller
 limit still allows one chunk or block per request. The reader caches each block
 separately and only merges adjacent misses.
-The default block size is 32 KiB for both caches. The in-memory LRU holds
-512 blocks by default (16 MiB).
+Both caches default to 32 KiB blocks. The in-memory LRU budgets 16 MiB
+when the block count is omitted, with room for at least one block. Pass an
+explicit count to keep a fixed number of blocks when changing block size.
+Use positive integers for `prefetchConcurrency` and `maxConcurrentFetches`.
+The browser cache separately bounds persistent lookups so a large prefetch
+cannot issue all its storage requests at once.
 
 For small spatial views, try `new LruBlockCache(16 * 1024, 1024)` or
 `new BrowserBlockCache({ blockSize: 16 * 1024 })`. Smaller blocks can reduce

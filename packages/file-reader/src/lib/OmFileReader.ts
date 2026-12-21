@@ -9,7 +9,7 @@ import {
   Range,
   OmFilePrefetchReadOptions,
 } from "./types";
-import { DEFAULT_IO_SIZE_MAX, runLimited, throwIfAborted } from "./utils";
+import { DEFAULT_IO_SIZE_MAX, runLimited, throwIfAborted, validateConcurrency } from "./utils";
 import { WasmModule, initWasm, getWasmModule } from "./wasm";
 
 // The intrinsic getter works across realms and ignores custom Symbol.toStringTag values.
@@ -512,10 +512,11 @@ export class OmFileReader {
   }
 
   private validateSelection(
-    { ranges, signal }: OmFilePrefetchReadOptions,
+    { ranges, signal, prefetchConcurrency }: OmFilePrefetchReadOptions,
     type?: keyof OmDataTypeToTypedArray
   ): number {
     throwIfAborted(signal);
+    if (prefetchConcurrency !== undefined) validateConcurrency(prefetchConcurrency);
     if (type !== undefined && this.dataType() !== type.valueOf()) {
       throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
     }

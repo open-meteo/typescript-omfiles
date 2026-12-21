@@ -1,8 +1,7 @@
-import { createFetchLimiter } from "../FetchLimiter";
 import { BlockBatch } from "../BlockBatch";
 import type { OffsetSize } from "../types";
 import { BlockCache } from "../BlockCache";
-import { DEFAULT_IO_SIZE_MAX, throwIfAborted } from "../utils";
+import { createLimiter, DEFAULT_IO_SIZE_MAX, throwIfAborted } from "../utils";
 import { OmFileReaderBackend } from "./OmFileReaderBackend";
 
 /**
@@ -189,7 +188,7 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
 
     // A planned range can split around persistent hits or blocks already in flight.
     // Share the request limit across all batches for this selection.
-    const schedule = concurrency === undefined ? undefined : createFetchLimiter(concurrency);
+    const schedule = concurrency === undefined ? undefined : createLimiter(concurrency);
     const tasks: (() => Promise<void>)[] = [];
     const limit = Math.max(1, Math.floor(ioSizeMax / this.cache.blockSize()));
     missing.sort((a, b) => b - a);

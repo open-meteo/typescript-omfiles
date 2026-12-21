@@ -1,9 +1,8 @@
 import type { BlockFetch } from "./BlockCache";
 import type { OmFileReaderBackend } from "./backends/OmFileReaderBackend";
-import type { Schedule } from "./FetchLimiter";
-import { throwIfAborted } from "./utils";
+import type { Schedule } from "./utils";
 
-const immediate: Schedule = (fetch, signal) => fetch(signal);
+const immediate: Schedule = (task) => task();
 
 interface Miss {
   start: number;
@@ -48,10 +47,19 @@ export class BlockBatch {
     const misses = this.pending;
     this.pending = [];
     misses.sort((a, b) => a.start - b.start);
+    this.dispatch(misses);
+  }
+
+  private dispatch(misses: Miss[]) {
     for (let i = 0; i < misses.length;) {
       const first = i++;
+      if (misses[first].signal.aborted) {
+        misses[first].reject(misses[first].signal.reason);
+        continue;
+      }
       while (
         i < misses.length &&
+        !misses[i].signal.aborted &&
         misses[i].start === misses[i - 1].end &&
         misses[i].end - misses[first].start <= this.ioSizeMax
       ) {
@@ -62,32 +70,32 @@ export class BlockBatch {
   }
 
   private async read(blocks: Miss[]) {
-    const start = blocks[0].start;
-    const size = blocks[blocks.length - 1].end - start;
     const controller = new AbortController();
+    const { signal } = controller;
+    let remaining = blocks.length;
     const cancel = () => {
-      if (blocks.every((block) => block.signal.aborted)) controller.abort();
+      if (--remaining === 0) controller.abort();
     };
     for (const block of blocks) block.signal.addEventListener("abort", cancel);
     try {
-      cancel();
-      throwIfAborted(controller.signal);
-      // Acquire the per-read slot first so queued reads never hold a browser-wide slot.
-      const bytes = await this.schedulePrefetch(
-        (signal) => this.schedule((fetchSignal) => this.backend.getBytes(start, size, fetchSignal), signal),
-        controller.signal
-      );
-      if (bytes.length !== size) throw new Error("Incomplete block range");
-      for (const block of blocks) {
-        // Copy each block so evicting its neighbours releases their storage, even for Node Buffers.
-        if (block.signal.aborted) {
-          block.reject(block.signal.reason);
-        } else if (blocks.length === 1) {
-          block.resolve(bytes);
-        } else {
-          block.resolve(new Uint8Array(bytes.subarray(block.start - start, block.end - start)));
+      const download = async () => {
+        // A subscriber left while waiting for a slot. Replan around cancelled
+        // blocks and release this slot before waiting for any new requests.
+        if (remaining !== blocks.length) return this.dispatch(blocks);
+
+        const start = blocks[0].start;
+        const size = blocks[blocks.length - 1].end - start;
+        const bytes = await this.backend.getBytes(start, size, signal);
+        if (bytes.length !== size) throw new Error("Incomplete block range");
+        for (const block of blocks) {
+          // A cached block should not retain the entire merged response.
+          if (block.signal.aborted) block.reject(block.signal.reason);
+          else if (blocks.length === 1) block.resolve(bytes);
+          else block.resolve(new Uint8Array(bytes.subarray(block.start - start, block.end - start)));
         }
-      }
+      };
+      // Acquire the per-read slot first so queued reads never hold a browser-wide slot.
+      await this.schedulePrefetch(() => this.schedule(download, signal), signal);
     } catch (error) {
       for (const block of blocks) block.reject(error);
     } finally {

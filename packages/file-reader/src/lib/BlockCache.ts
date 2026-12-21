@@ -50,7 +50,10 @@ export class LruBlockCache implements BlockCache {
   private readonly cache = new Map<bigint, Uint8Array>();
   private readonly inflight = new InflightFetches<bigint>();
 
-  constructor(blockSize: number = DEFAULT_BLOCK_SIZE, maxBlocks = blockSize === DEFAULT_BLOCK_SIZE ? 512 : 256) {
+  constructor(
+    blockSize: number = DEFAULT_BLOCK_SIZE,
+    maxBlocks = Math.max(1, Math.floor((16 * 1024 * 1024) / blockSize))
+  ) {
     this._blockSize = blockSize;
     this.maxBlocks = maxBlocks;
   }

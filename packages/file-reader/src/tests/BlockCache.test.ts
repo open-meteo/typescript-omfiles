@@ -22,6 +22,18 @@ function controlledFetch() {
 }
 
 describe("LruBlockCache", () => {
+  it("sizes the default LRU by bytes and honours an explicit block count", async () => {
+    const cache = new LruBlockCache(8 * 1024 * 1024);
+    const explicit = new LruBlockCache(8 * 1024 * 1024, 3);
+    for (const key of [0n, 1n, 2n]) {
+      await cache.get(key, () => Promise.resolve(bytes));
+      await explicit.get(key, () => Promise.resolve(bytes));
+    }
+    expect(cache.has(0n)).toBe(false);
+    expect(cache.has(1n)).toBe(true);
+    expect(explicit.has(0n)).toBe(true);
+  });
+
   it("rejects an already aborted caller when the block is cached", async () => {
     const cache = new LruBlockCache();
     const fetch = vi.fn(() => Promise.resolve(bytes));
@@ -41,16 +53,16 @@ describe("BrowserBlockCache", () => {
 
   beforeEach(() => {
     const stored = new Map<string, Response>();
+    const store = {
+      match: (url: string) => Promise.resolve(stored.get(url)?.clone()),
+      put: (url: string, response: Response) => {
+        stored.set(url, response);
+        return Promise.resolve();
+      },
+      keys: () => Promise.resolve([]),
+    };
     vi.stubGlobal("caches", {
-      open: () =>
-        Promise.resolve({
-          match: (url: string) => Promise.resolve(stored.get(url)?.clone()),
-          put: (url: string, response: Response) => {
-            stored.set(url, response);
-            return Promise.resolve();
-          },
-          keys: () => Promise.resolve([]),
-        }),
+      open: () => Promise.resolve(store),
       delete: () => {
         stored.clear();
         return Promise.resolve(true);
@@ -132,6 +144,61 @@ describe("BrowserBlockCache", () => {
       await seed.clear();
     }
   );
+
+  it.each([0, -1, 1.5, NaN, Infinity])("rejects invalid concurrency %s before queuing work", async (limit) => {
+    expect(() => new BrowserBlockCache({ maxConcurrentFetches: limit })).toThrow(RangeError);
+    const reader = BlockCacheBackend.withStringKeys(new FileBackend(bytes), cache, "file");
+    await expect(reader.collectPrefetchRanges([{ offset: 0, size: 3 }], undefined, 32, limit)).rejects.toThrow(
+      RangeError
+    );
+  });
+
+  it("bounds persistent lookups without splitting a contiguous cold download", async () => {
+    const store = await caches.open("om-file-cache");
+    let active = 0,
+      peak = 0;
+    vi.spyOn(store, "match").mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      await flush();
+      active--;
+      return undefined;
+    });
+    const data = new Uint8Array(1024);
+    const backend = new FileBackend(data);
+    const fetch = vi.spyOn(backend, "getBytes");
+    cache = new BrowserBlockCache({ blockSize: 16 });
+    const reader = BlockCacheBackend.withStringKeys(backend, cache, "file");
+    expect(await reader.getBytes(0, 1024)).toEqual(data);
+    expect(peak).toBe(16);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops cancelled edges and gaps before a shared range leaves the queue", async () => {
+    const data = Uint8Array.from({ length: 96 }, (_, i) => i);
+    const backend = new FileBackend(data);
+    const download = vi.spyOn(backend, "getBytes");
+    cache = new BrowserBlockCache({ blockSize: 16, maxConcurrentFetches: 1 });
+    const reader = BlockCacheBackend.withStringKeys(backend, cache, "file");
+    const { fetch, calls } = controlledFetch();
+    const busy = cache.get("busy", fetch);
+    await flush();
+    const controller = new AbortController();
+    const abandoned = reader.getBytes(0, 96, controller.signal);
+    await flush();
+    const left = reader.getBytes(16, 32);
+    const right = reader.getBytes(64, 16);
+    controller.abort();
+    await expect(abandoned).rejects.toThrow();
+    expect(download).not.toHaveBeenCalled();
+    calls[0].resolve(bytes);
+    await busy;
+    expect(await left).toEqual(data.slice(16, 48));
+    expect(await right).toEqual(data.slice(64, 80));
+    expect(download.mock.calls.map(([offset, size]) => [offset, size])).toEqual([
+      [16, 32],
+      [64, 16],
+    ]);
+  });
 
   it("skips a cancelled download waiting for a fetch slot", async () => {
     cache = new BrowserBlockCache({ maxConcurrentFetches: 1 });

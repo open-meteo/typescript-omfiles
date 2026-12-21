@@ -75,6 +75,32 @@ export async function fetchRetry(
   throw lastError!;
 }
 
+export type Schedule = <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
+
+export function validateConcurrency(limit: number): void {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Concurrency must be a positive integer");
+}
+
+/** Each scheduler owns its slots. A completed task hands its slot to the oldest waiter. */
+export function createLimiter(limit: number): Schedule {
+  validateConcurrency(limit);
+  let active = 0;
+  const waiting: (() => void)[] = [];
+
+  return async (task, signal) => {
+    if (active < limit) active++;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      throwIfAborted(signal);
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
 /**
  * Runs `tasks` with at most `limit` of them in flight, in order.
  *
@@ -85,6 +111,7 @@ export async function fetchRetry(
  * also keeps every slot busy when one task is slower than its neighbours.
  */
 export async function runLimited<T>(tasks: (() => Promise<T>)[], limit: number, signal?: AbortSignal): Promise<T[]> {
+  validateConcurrency(limit);
   const results: T[] = new Array(tasks.length) as T[];
   let next = 0;
   let stopped = false;

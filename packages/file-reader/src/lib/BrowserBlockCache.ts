@@ -1,7 +1,6 @@
 import { BlockCache, BlockFetch, DEFAULT_BLOCK_SIZE } from "./BlockCache";
-import { createFetchLimiter, type Schedule } from "./FetchLimiter";
 import { InflightFetches } from "./InflightFetches";
-import { throwIfAborted } from "./utils";
+import { createLimiter, type Schedule, throwIfAborted } from "./utils";
 
 /** Summary statistics for the cache */
 export interface CacheStats {
@@ -74,6 +73,8 @@ export class BrowserBlockCache implements BlockCache<string> {
   private cachePromise: Promise<Cache> | null = null;
 
   private readonly limitedFetch: Schedule;
+  // Limit Cache API work independently so a large prefetch cannot flood the browser.
+  private readonly lookup = createLimiter(16);
 
   constructor(options: BrowserBlockCacheOptions = {}) {
     // Guard early to make misuse in SSR or non-Cache environments immediate and clear
@@ -87,7 +88,7 @@ export class BrowserBlockCache implements BlockCache<string> {
     this.memCacheTtlMs = options.memCacheTtlMs ?? 1000;
     this.maxBytes = options.maxBytes ?? 1024 * 1024 * 1024; // 1GB default
     this.evictionFraction = options.evictionFraction ?? 0.1;
-    this.limitedFetch = createFetchLimiter(options.maxConcurrentFetches ?? 10);
+    this.limitedFetch = createLimiter(options.maxConcurrentFetches ?? 10);
   }
 
   has(key: string, refresh = false): boolean {
@@ -105,7 +106,7 @@ export class BrowserBlockCache implements BlockCache<string> {
     const cache = await this.getCache();
     if (cache) {
       const url = this.resolveUrl(key);
-      const fileSize = (await cache.match(url))?.headers.get("X-Om-File-Size");
+      const fileSize = (await this.lookup(() => cache.match(url)))?.headers.get("X-Om-File-Size");
       if (fileSize) {
         return parseInt(fileSize, 10);
       }
@@ -252,7 +253,7 @@ export class BrowserBlockCache implements BlockCache<string> {
       url,
       async (fetchSignal) => {
         const cachePromise = this.getCache();
-        const lookup = cachePromise.then((cache) => cache?.match(url));
+        const lookup = this.lookup(async () => (await cachePromise)?.match(url), fetchSignal);
         fetchFn.batch?.prepare(lookup, this.limitedFetch);
         const cached = await lookup;
         if (cached) {
@@ -262,7 +263,9 @@ export class BrowserBlockCache implements BlockCache<string> {
         }
 
         throwIfAborted(fetchSignal);
-        const data = await (fetchFn.batch ? fetchFn(fetchSignal) : this.limitedFetch(fetchFn, fetchSignal));
+        const data = await (fetchFn.batch
+          ? fetchFn(fetchSignal)
+          : this.limitedFetch(() => fetchFn(fetchSignal), fetchSignal));
         const cache = await cachePromise;
         this.setMemCache(url, data);
         // Store in browser Cache API with metadata in headers
