@@ -165,7 +165,11 @@ describe("BlockCacheBackend – shared block fetches", () => {
   it("skips a queued prefetch after cancellation while a shared download finishes", async () => {
     const { backend, cached } = makeBackend();
     const controller = new AbortController();
-    const tasks = await cached.collectPrefetchRanges([{ offset: 0, size: 64 }], controller.signal, 32, 1);
+    const tasks = await cached.collectPrefetchRanges([{ offset: 0, size: 64 }], {
+      signal: controller.signal,
+      ioSizeMax: 32,
+      prefetchConcurrency: 1,
+    });
     const prefetch = Promise.all(tasks.map((task) => task()));
     await flushMicrotasks();
     expect(backend.calls).toHaveLength(1);

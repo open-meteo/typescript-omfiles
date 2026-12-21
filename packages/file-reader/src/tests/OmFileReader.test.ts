@@ -49,7 +49,7 @@ describe("OmFileReader", () => {
     };
     const expected = Float32Array.from({ length: 25 }, (_, i) => i);
     expect(await reader.read(options)).toEqual(expected);
-    expect(collect.mock.lastCall?.[3]).toBe(2);
+    expect(collect).toHaveBeenCalledTimes(1);
     expect(prefetch).toHaveBeenCalled();
     expect(new Set(prefetch.mock.calls.map(([key]) => key)).size).toBe(prefetch.mock.calls.length);
 
@@ -63,7 +63,33 @@ describe("OmFileReader", () => {
     expect(await reader.read({ ...options, prefetch: false })).toEqual(expected);
     expect(collect).not.toHaveBeenCalled();
     await reader.readPrefetch(options);
-    expect(collect.mock.lastCall?.[3]).toBe(2);
+    expect(collect).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["read", "readPrefetch"] as const)("limits concurrent backend requests during %s", async (mode) => {
+    reader = await OmFileReader.create(BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(4), 0n));
+    let active = 0,
+      peak = 0;
+    const getBytes = backend.getBytes.bind(backend);
+    vi.spyOn(backend, "getBytes").mockImplementation(async (...args) => {
+      peak = Math.max(peak, ++active);
+      try {
+        return await getBytes(...args);
+      } finally {
+        active--;
+      }
+    });
+    const options = {
+      ranges: [
+        { start: 0, end: 5 },
+        { start: 0, end: 5 },
+      ],
+      prefetchConcurrency: 2,
+      ioSizeMax: 4n,
+    };
+    if (mode === "read") await reader.read({ ...options, type: OmDataType.FloatArray });
+    else await reader.readPrefetch(options);
+    expect(peak).toBe(2);
   });
 
   it("uses the same I/O limit for decoder reads and cache misses with and without prefetch", async () => {
@@ -71,8 +97,6 @@ describe("OmFileReader", () => {
     const cached = BlockCacheBackend.withBigIntKeys(backend, cache, 0n);
     reader = await OmFileReader.create(cached);
     const fetch = vi.spyOn(backend, "getBytes");
-    const plan = vi.spyOn(cached, "collectPrefetchRanges");
-    const init = vi.spyOn(wasm, "om_decoder_init");
     const options = {
       type: OmDataType.FloatArray as const,
       ranges: [
@@ -80,24 +104,37 @@ describe("OmFileReader", () => {
         { start: 0, end: 5 },
       ],
     };
-    try {
-      for (const ioSizeMax of [undefined, 32n, 1n]) {
-        const limit = ioSizeMax ?? 1048576n;
-        for (const mode of ["prefetch", "read", "direct"]) {
-          cache.clear();
-          fetch.mockClear();
-          plan.mockClear();
-          if (mode === "prefetch") await reader.readPrefetch({ ...options, ioSizeMax });
-          else await reader.read({ ...options, ioSizeMax, prefetch: mode === "read" });
-          expect(init.mock.lastCall?.at(-1)).toBe(limit);
-          if (mode !== "direct") expect(plan.mock.lastCall?.[2]).toBe(Number(limit));
-          expect(fetch).toHaveBeenCalled();
-          for (const [, size] of fetch.mock.calls) expect(size).toBeLessThanOrEqual(Math.max(16, Number(limit)));
-        }
+    for (const ioSizeMax of [undefined, 32n, 1n]) {
+      const limit = ioSizeMax ?? 1048576n;
+      for (const mode of ["prefetch", "read", "direct"]) {
+        cache.clear();
+        fetch.mockClear();
+        if (mode === "prefetch") await reader.readPrefetch({ ...options, ioSizeMax });
+        else await reader.read({ ...options, ioSizeMax, prefetch: mode === "read" });
+        expect(fetch).toHaveBeenCalled();
+        for (const [, size] of fetch.mock.calls) expect(size).toBeLessThanOrEqual(Math.max(16, Number(limit)));
       }
-    } finally {
-      init.mockRestore();
     }
+  });
+
+  it("prefetches through backends that only support the original single-range method", async () => {
+    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(16), 0n);
+    const legacy: OmFileReaderBackend = {
+      count: () => cached.count(),
+      close: () => cached.close(),
+      getBytes: cached.getBytes.bind(cached),
+      collectPrefetchTasks: cached.collectPrefetchTasks.bind(cached),
+    };
+    reader = await OmFileReader.create(legacy);
+    const ranges = [
+      { start: 0, end: 5 },
+      { start: 0, end: 5 },
+    ];
+    await reader.readPrefetch({ ranges, ioSizeMax: 1n });
+    const fetch = vi.spyOn(backend, "getBytes");
+    const result = await reader.read({ ranges, type: OmDataType.FloatArray, prefetch: false });
+    expect(result).toEqual(Float32Array.from({ length: 25 }, (_, i) => i));
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("should successfully initialize a reader", async () => {

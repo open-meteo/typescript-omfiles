@@ -1,3 +1,4 @@
+import { mockCacheStorage } from "./mockCacheStorage";
 import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
 import { FileBackend } from "../lib/backends/FileBackend";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -52,28 +53,19 @@ describe("BrowserBlockCache", () => {
   let cache: BrowserBlockCache;
 
   beforeEach(() => {
-    const stored = new Map<string, Response>();
-    const store = {
-      match: (url: string) => Promise.resolve(stored.get(url)?.clone()),
-      put: (url: string, response: Response) => {
-        stored.set(url, response);
-        return Promise.resolve();
-      },
-      keys: () => Promise.resolve([]),
-    };
-    vi.stubGlobal("caches", {
-      open: () => Promise.resolve(store),
-      delete: () => {
-        stored.clear();
-        return Promise.resolve(true);
-      },
-    });
+    mockCacheStorage();
     cache = new BrowserBlockCache();
   });
 
   afterEach(async () => {
     await cache.clear();
     vi.unstubAllGlobals();
+  });
+
+  it.each([0, -1, 0.5, NaN, Infinity])("rejects invalid block sizes and counts (%s)", (size) => {
+    expect(() => new BrowserBlockCache({ blockSize: size })).toThrow(RangeError);
+    expect(() => new LruBlockCache(size)).toThrow(RangeError);
+    expect(() => new LruBlockCache(16, size)).toThrow(RangeError);
   });
 
   it("rejects an already aborted caller even when the block is in memory", async () => {
@@ -127,7 +119,10 @@ describe("BrowserBlockCache", () => {
       // Reopen with cold memory. Each of the two planned ranges splits into four downloads.
       cache = new BrowserBlockCache({ blockSize: 16, maxConcurrentFetches });
       const reader = BlockCacheBackend.withStringKeys(backend, cache, "file");
-      const tasks = await reader.collectPrefetchRanges([{ offset: 0, size: data.length }], undefined, 128, concurrency);
+      const tasks = await reader.collectPrefetchRanges([{ offset: 0, size: data.length }], {
+        ioSizeMax: 128,
+        prefetchConcurrency: concurrency,
+      });
       expect(tasks).toHaveLength(2);
       let active = 0;
       let peak = 0;
@@ -148,9 +143,9 @@ describe("BrowserBlockCache", () => {
   it.each([0, -1, 1.5, NaN, Infinity])("rejects invalid concurrency %s before queuing work", async (limit) => {
     expect(() => new BrowserBlockCache({ maxConcurrentFetches: limit })).toThrow(RangeError);
     const reader = BlockCacheBackend.withStringKeys(new FileBackend(bytes), cache, "file");
-    await expect(reader.collectPrefetchRanges([{ offset: 0, size: 3 }], undefined, 32, limit)).rejects.toThrow(
-      RangeError
-    );
+    await expect(
+      reader.collectPrefetchRanges([{ offset: 0, size: 3 }], { ioSizeMax: 32, prefetchConcurrency: limit })
+    ).rejects.toThrow(RangeError);
   });
 
   it("bounds persistent lookups without splitting a contiguous cold download", async () => {

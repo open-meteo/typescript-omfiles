@@ -1,6 +1,6 @@
-import { BlockCache, BlockFetch, DEFAULT_BLOCK_SIZE } from "./BlockCache";
+import { BlockCache, BlockFetch, type BlockLookups, DEFAULT_BLOCK_SIZE } from "./BlockCache";
 import { InflightFetches } from "./InflightFetches";
-import { createLimiter, type Schedule, throwIfAborted } from "./utils";
+import { createLimiter, type TaskLimiter, throwIfAborted, validatePositiveInteger } from "./utils";
 
 /** Summary statistics for the cache */
 export interface CacheStats {
@@ -72,9 +72,9 @@ export class BrowserBlockCache implements BlockCache<string> {
   /** Cached reference to the opened Cache object */
   private cachePromise: Promise<Cache> | null = null;
 
-  private readonly limitedFetch: Schedule;
+  readonly limitNetwork: TaskLimiter;
   // Limit Cache API work independently so a large prefetch cannot flood the browser.
-  private readonly lookup = createLimiter(16);
+  private readonly limitCacheLookup = createLimiter(16);
 
   constructor(options: BrowserBlockCacheOptions = {}) {
     // Guard early to make misuse in SSR or non-Cache environments immediate and clear
@@ -84,11 +84,12 @@ export class BrowserBlockCache implements BlockCache<string> {
       );
     }
     this._blockSize = options.blockSize ?? DEFAULT_BLOCK_SIZE;
+    validatePositiveInteger(this._blockSize, "Block size");
     this.cacheName = options.cacheName ?? "om-file-cache";
     this.memCacheTtlMs = options.memCacheTtlMs ?? 1000;
     this.maxBytes = options.maxBytes ?? 1024 * 1024 * 1024; // 1GB default
     this.evictionFraction = options.evictionFraction ?? 0.1;
-    this.limitedFetch = createLimiter(options.maxConcurrentFetches ?? 10);
+    this.limitNetwork = createLimiter(options.maxConcurrentFetches ?? 10);
   }
 
   has(key: string, refresh = false): boolean {
@@ -106,7 +107,7 @@ export class BrowserBlockCache implements BlockCache<string> {
     const cache = await this.getCache();
     if (cache) {
       const url = this.resolveUrl(key);
-      const fileSize = (await this.lookup(() => cache.match(url)))?.headers.get("X-Om-File-Size");
+      const fileSize = (await this.limitCacheLookup(() => cache.match(url)))?.headers.get("X-Om-File-Size");
       if (fileSize) {
         return parseInt(fileSize, 10);
       }
@@ -238,7 +239,13 @@ export class BrowserBlockCache implements BlockCache<string> {
     this.refreshEvictionTimer(url);
   }
 
-  async get(key: string, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal): Promise<Uint8Array> {
+  async get(
+    key: string,
+    fetchFn: BlockFetch,
+    fileSize?: number,
+    signal?: AbortSignal,
+    batch?: BlockLookups
+  ): Promise<Uint8Array> {
     throwIfAborted(signal);
     const url = this.resolveUrl(key);
 
@@ -253,8 +260,8 @@ export class BrowserBlockCache implements BlockCache<string> {
       url,
       async (fetchSignal) => {
         const cachePromise = this.getCache();
-        const lookup = this.lookup(async () => (await cachePromise)?.match(url), fetchSignal);
-        fetchFn.batch?.prepare(lookup, this.limitedFetch);
+        const lookup = this.limitCacheLookup(async () => (await cachePromise)?.match(url), fetchSignal);
+        batch?.waitFor(lookup);
         const cached = await lookup;
         if (cached) {
           const data = new Uint8Array(await cached.arrayBuffer());
@@ -263,9 +270,7 @@ export class BrowserBlockCache implements BlockCache<string> {
         }
 
         throwIfAborted(fetchSignal);
-        const data = await (fetchFn.batch
-          ? fetchFn(fetchSignal)
-          : this.limitedFetch(() => fetchFn(fetchSignal), fetchSignal));
+        const data = await (batch ? fetchFn(fetchSignal) : this.limitNetwork(() => fetchFn(fetchSignal), fetchSignal));
         const cache = await cachePromise;
         this.setMemCache(url, data);
         // Store in browser Cache API with metadata in headers
@@ -298,8 +303,14 @@ export class BrowserBlockCache implements BlockCache<string> {
     );
   }
 
-  async prefetch(key: string, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal): Promise<void> {
-    await this.get(key, fetchFn, fileSize, signal).catch(() => {
+  async prefetch(
+    key: string,
+    fetchFn: BlockFetch,
+    fileSize?: number,
+    signal?: AbortSignal,
+    batch?: BlockLookups
+  ): Promise<void> {
+    await this.get(key, fetchFn, fileSize, signal, batch).catch(() => {
       // ignore errors during prefetch
     });
   }

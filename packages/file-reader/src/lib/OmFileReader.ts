@@ -1,4 +1,4 @@
-import { OmFileReaderBackend } from "./backends/OmFileReaderBackend";
+import { type OmFileReaderBackend, type ReadIoOptions, planPrefetch } from "./backends/OmFileReaderBackend";
 import {
   OffsetSize,
   OmDataType,
@@ -6,10 +6,9 @@ import {
   OmDataTypeToTypedArray,
   OmFileReadOptions,
   OmFileReadIntoOptions,
-  Range,
   OmFilePrefetchReadOptions,
 } from "./types";
-import { DEFAULT_IO_SIZE_MAX, runLimited, throwIfAborted, validateConcurrency } from "./utils";
+import { DEFAULT_IO_SIZE_MAX, runLimited, throwIfAborted, validatePositiveInteger } from "./utils";
 import { WasmModule, initWasm, getWasmModule } from "./wasm";
 
 // The intrinsic getter works across realms and ignores custom Symbol.toStringTag values.
@@ -465,50 +464,20 @@ export class OmFileReader {
     options: OmFileReadOptions<T>,
     output: TypedArray
   ): Promise<void> {
-    const {
-      ranges,
-      prefetch = true,
-      prefetchConcurrency = 10,
-      ioSizeMax = BigInt(DEFAULT_IO_SIZE_MAX),
-      ioSizeMerge = BigInt(2048),
-      signal,
-    } = options;
-
-    await this._runWithDecoder(
-      ranges,
-      ioSizeMax,
-      ioSizeMerge,
-      async (decoderPtr) => {
-        await this.decode(decoderPtr, output, Number(ioSizeMax), signal, prefetch ? prefetchConcurrency : undefined);
-      },
-      signal
+    await this._runWithDecoder(options, 10, (decoderPtr, io) =>
+      this.decode(decoderPtr, output, io, options.prefetch !== false && this.canPrefetch)
     );
   }
 
-  /**
-   * Warms up the backend cache by requesting the necessary data blocks
-   * without decoding them or copying them to a TypedArray.
-   */
-  async readPrefetch(options: OmFilePrefetchReadOptions): Promise<void> {
-    const {
-      ranges,
-      prefetchConcurrency = 20,
-      ioSizeMax = BigInt(DEFAULT_IO_SIZE_MAX),
-      ioSizeMerge = BigInt(2048),
-      signal,
-    } = options;
+  private get canPrefetch(): boolean {
+    return !!(this.backend.collectPrefetchRanges ?? this.backend.collectPrefetchTasks);
+  }
 
+  /** Warms the cache without decoding or allocating an output array. */
+  async readPrefetch(options: OmFilePrefetchReadOptions): Promise<void> {
     this.validateSelection(options);
-    if (!this.backend.collectPrefetchRanges && !this.backend.collectPrefetchTasks) return;
-    await this._runWithDecoder(
-      ranges,
-      ioSizeMax,
-      ioSizeMerge,
-      async (decoderPtr) => {
-        await this.decodePrefetch(decoderPtr, Number(ioSizeMax), prefetchConcurrency, signal);
-      },
-      signal
-    );
+    if (!this.canPrefetch) return;
+    await this._runWithDecoder(options, 20, (decoderPtr, io) => this.decodePrefetch(decoderPtr, io));
   }
 
   private validateSelection(
@@ -516,7 +485,7 @@ export class OmFileReader {
     type?: keyof OmDataTypeToTypedArray
   ): number {
     throwIfAborted(signal);
-    if (prefetchConcurrency !== undefined) validateConcurrency(prefetchConcurrency);
+    if (prefetchConcurrency !== undefined) validatePositiveInteger(prefetchConcurrency, "Prefetch concurrency");
     if (type !== undefined && this.dataType() !== type.valueOf()) {
       throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
     }
@@ -539,52 +508,24 @@ export class OmFileReader {
     return count;
   }
 
-  private async decodePrefetch(
-    decoderPtr: number,
-    ioSizeMax: number,
-    concurrency = 10,
-    signal?: AbortSignal
-  ): Promise<void> {
-    if (!this.backend.collectPrefetchRanges && !this.backend.collectPrefetchTasks) return;
-
+  private async decodePrefetch(decoderPtr: number, io: ReadIoOptions): Promise<void> {
     const ranges: OffsetSize[] = [];
-    const individualTasks: (() => Promise<void>)[] = [];
-    const seen = new Set<number>();
-
-    await this._iterateDataBlocks(
-      decoderPtr,
-      ioSizeMax,
-      async (dataReadPtr) => {
-        const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
-        const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
-
-        if (dataCount === 0) return;
-        if (this.backend.collectPrefetchRanges) {
-          ranges.push({ offset: dataOffset, size: dataCount });
-          return;
-        }
-        const tasks = await this.backend.collectPrefetchTasks!(dataOffset, dataCount, signal, seen);
-        for (const task of tasks) individualTasks.push(task);
-      },
-      signal
-    );
-
-    const allTasks =
-      ranges.length && this.backend.collectPrefetchRanges
-        ? await this.backend.collectPrefetchRanges(ranges, signal, ioSizeMax, concurrency)
-        : individualTasks;
-    if (allTasks.length > 0) {
-      await runLimited(allTasks, concurrency, signal);
-    }
+    await this._iterateDataBlocks(decoderPtr, io, (ptr) => {
+      const size = Number(this.wasm.getValue(ptr + 8, "i64"));
+      if (size) ranges.push({ offset: Number(this.wasm.getValue(ptr, "i64")), size });
+    });
+    if (!ranges.length) return;
+    const tasks = await planPrefetch(this.backend, ranges, io);
+    if (tasks.length) await runLimited(tasks, io.prefetchConcurrency, io.signal);
   }
 
   private async decode(
     decoderPtr: number,
     outputArray: TypedArray,
-    ioSizeMax: number,
-    signal?: AbortSignal,
-    prefetchConcurrency?: number
+    io: ReadIoOptions,
+    prefetch: boolean
   ): Promise<void> {
+    const { signal } = io;
     const outputPtr = this.allocate(outputArray.byteLength);
     let chunkBufferPtr = 0;
     let errorPtr = 0;
@@ -594,51 +535,40 @@ export class OmFileReader {
       chunkBufferPtr = this.allocate(chunkBufferSize);
       errorPtr = this.allocate(4);
       this.wasm.setValue(errorPtr, this.wasm.ERROR_OK, "i32");
-      await this._iterateDataBlocks(
-        decoderPtr,
-        ioSizeMax,
-        async (dataReadPtr) => {
-          const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
-          const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
-          const chunkIndexPtr = dataReadPtr + 32; // offset(8), count(8), indexRange(16)
+      await this._iterateDataBlocks(decoderPtr, io, async (dataReadPtr) => {
+        const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
+        const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
+        const chunkIndexPtr = dataReadPtr + 32; // offset(8), count(8), indexRange(16)
 
-          // Index reads already go through the cache. Start a separate prefetch
-          // traversal only when the first missing payload needs parallel I/O.
-          if (
-            dataCount > 0 &&
-            prefetchConcurrency !== undefined &&
-            (this.backend.collectPrefetchRanges ?? this.backend.collectPrefetchTasks) &&
-            !this.backend.isCached?.(dataOffset, dataCount)
-          ) {
-            await this.decodePrefetch(decoderPtr, ioSizeMax, prefetchConcurrency, signal);
-            prefetchConcurrency = undefined;
-            throwIfAborted(signal);
+        // Index reads already go through the cache. Start a separate prefetch
+        // traversal only when the first missing payload needs parallel I/O.
+        if (dataCount > 0 && prefetch && !this.backend.isCached?.(dataOffset, dataCount)) {
+          await this.decodePrefetch(decoderPtr, io);
+          prefetch = false;
+          throwIfAborted(signal);
+        }
+
+        // Empty chunks decode to NaNs without a backend request.
+        const dataBlockPtr = dataCount === 0 ? 0 : await this._readDataBlock(dataOffset, dataCount, io);
+
+        try {
+          const success = this.wasm.om_decoder_decode_chunks(
+            decoderPtr,
+            chunkIndexPtr,
+            dataBlockPtr,
+            BigInt(dataCount),
+            outputPtr,
+            chunkBufferPtr,
+            errorPtr
+          );
+
+          if (!success) {
+            throw new Error(`Decoder failed: error ${this.wasm.getValue(errorPtr, "i32")}`);
           }
-
-          // Empty chunks decode to NaNs without a backend request.
-          const dataBlockPtr =
-            dataCount === 0 ? 0 : await this._readDataBlock(dataOffset, dataCount, signal, ioSizeMax);
-
-          try {
-            const success = this.wasm.om_decoder_decode_chunks(
-              decoderPtr,
-              chunkIndexPtr,
-              dataBlockPtr,
-              BigInt(dataCount),
-              outputPtr,
-              chunkBufferPtr,
-              errorPtr
-            );
-
-            if (!success) {
-              throw new Error(`Decoder failed: error ${this.wasm.getValue(errorPtr, "i32")}`);
-            }
-          } finally {
-            this.wasm._free(dataBlockPtr);
-          }
-        },
-        signal
-      );
+        } finally {
+          this.wasm._free(dataBlockPtr);
+        }
+      });
 
       throwIfAborted(signal);
       const target = new Uint8Array(outputArray.buffer, outputArray.byteOffset, outputArray.byteLength);
@@ -655,11 +585,15 @@ export class OmFileReader {
    * Handles memory allocation and cleanup for ranges and the decoder.
    */
   private async _runWithDecoder(
-    ranges: Range[],
-    ioSizeMax: bigint,
-    ioSizeMerge: bigint,
-    task: (decoderPtr: number) => Promise<void>,
-    signal?: AbortSignal
+    {
+      ranges,
+      ioSizeMax = BigInt(DEFAULT_IO_SIZE_MAX),
+      ioSizeMerge = 2048n,
+      signal,
+      prefetchConcurrency,
+    }: OmFilePrefetchReadOptions,
+    defaultConcurrency: number,
+    task: (decoderPtr: number, io: ReadIoOptions) => Promise<void>
   ): Promise<void> {
     throwIfAborted(signal);
     const { variableDataPtr, readers } = this;
@@ -703,7 +637,11 @@ export class OmFileReader {
         }
 
         // Run the specific work (decode or prefetch)
-        await task(decoderPtr);
+        await task(decoderPtr, {
+          signal,
+          ioSizeMax: Number(ioSizeMax),
+          prefetchConcurrency: prefetchConcurrency ?? defaultConcurrency,
+        });
       } finally {
         this.wasm._free(decoderPtr);
         readers.count--;
@@ -719,10 +657,10 @@ export class OmFileReader {
 
   private async _iterateDataBlocks(
     decoderPtr: number,
-    ioSizeMax: number,
-    callback: (dataReadPtr: number, indexDataPtr: number, indexCount: bigint) => Promise<void>,
-    signal?: AbortSignal
+    io: ReadIoOptions,
+    callback: (dataReadPtr: number) => void | Promise<void>
   ): Promise<void> {
+    const { signal } = io;
     const errorPtr = this.allocate(4);
     let indexReadPtr = 0;
 
@@ -736,7 +674,7 @@ export class OmFileReader {
         const indexCount = Number(this.wasm.getValue(indexReadPtr + 8, "i64"));
 
         // Get bytes for index-read
-        const indexDataPtr = await this._readDataBlock(indexOffset, indexCount, signal, ioSizeMax);
+        const indexDataPtr = await this._readDataBlock(indexOffset, indexCount, io);
         let dataReadPtr = 0;
 
         try {
@@ -746,7 +684,8 @@ export class OmFileReader {
             this.wasm.om_decoder_next_data_read(decoderPtr, dataReadPtr, indexDataPtr, BigInt(indexCount), errorPtr)
           ) {
             throwIfAborted(signal);
-            await callback(dataReadPtr, indexDataPtr, BigInt(indexCount));
+            const pending = callback(dataReadPtr);
+            if (pending) await pending;
           }
 
           // Check for errors after the data_read loop finishes for this index block
@@ -775,7 +714,7 @@ export class OmFileReader {
     return ptr;
   }
 
-  private fetchBlock(offset: number, size: number, signal?: AbortSignal, ioSizeMax?: number): Promise<Uint8Array> {
+  private fetchBlock(offset: number, size: number, io?: ReadIoOptions): Promise<Uint8Array> {
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -785,17 +724,12 @@ export class OmFileReader {
     ) {
       throw new RangeError("Invalid file range");
     }
-    return this.backend.getBytes(offset, size, signal, ioSizeMax);
+    return this.backend.getBytes(offset, size, io?.signal, io?.ioSizeMax);
   }
 
-  private async _readDataBlock(
-    offset: number,
-    size: number,
-    signal?: AbortSignal,
-    ioSizeMax?: number
-  ): Promise<number> {
-    const data = await this.fetchBlock(offset, size, signal, ioSizeMax);
-    throwIfAborted(signal);
+  private async _readDataBlock(offset: number, size: number, io?: ReadIoOptions): Promise<number> {
+    const data = await this.fetchBlock(offset, size, io);
+    throwIfAborted(io?.signal);
     return this.copyBlock(data, size);
   }
 

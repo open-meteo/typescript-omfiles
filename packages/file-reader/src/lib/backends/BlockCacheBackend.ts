@@ -2,7 +2,7 @@ import { BlockBatch } from "../BlockBatch";
 import type { OffsetSize } from "../types";
 import { BlockCache } from "../BlockCache";
 import { createLimiter, DEFAULT_IO_SIZE_MAX, throwIfAborted } from "../utils";
-import { OmFileReaderBackend } from "./OmFileReaderBackend";
+import type { OmFileReaderBackend, PrefetchTask, ReadIoOptions } from "./OmFileReaderBackend";
 
 /**
  * Wraps a backend for caching blocks of data.
@@ -105,7 +105,8 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
       this.getBlockKey(block),
       batch?.fetch(start, end) ?? ((fetchSignal) => this.backend.getBytes(start, end - start, fetchSignal)),
       fileSize,
-      signal
+      signal,
+      batch
     );
     return { start, end, data };
   }
@@ -125,7 +126,7 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
       return (await data).subarray(offset - start, offset - start + size);
     }
 
-    const batch = new BlockBatch(this.backend, ioSizeMax);
+    const batch = new BlockBatch(this.backend, ioSizeMax, this.cache.limitNetwork);
     const output = new Uint8Array(size);
     const promises: Promise<void>[] = [];
     for (let block = first; block <= last; block++) {
@@ -162,16 +163,14 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     size: number,
     signal?: AbortSignal,
     seen?: Set<number>
-  ): Promise<(() => Promise<void>)[]> {
-    return this.collectPrefetchRanges([{ offset, size }], signal, DEFAULT_IO_SIZE_MAX, undefined, seen);
+  ): Promise<PrefetchTask[]> {
+    return this.collectPrefetchRanges([{ offset, size }], { signal }, seen);
   }
 
   /** Plan across decoder ranges so their boundaries do not split contiguous reads. */
   async collectPrefetchRanges(
     ranges: OffsetSize[],
-    signal?: AbortSignal,
-    ioSizeMax = DEFAULT_IO_SIZE_MAX,
-    concurrency?: number,
+    { signal, ioSizeMax = DEFAULT_IO_SIZE_MAX, prefetchConcurrency }: Partial<ReadIoOptions> = {},
     seen = new Set<number>()
   ) {
     throwIfAborted(signal);
@@ -188,8 +187,8 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
 
     // A planned range can split around persistent hits or blocks already in flight.
     // Share the request limit across all batches for this selection.
-    const schedule = concurrency === undefined ? undefined : createLimiter(concurrency);
-    const tasks: (() => Promise<void>)[] = [];
+    const limitPrefetch = prefetchConcurrency === undefined ? undefined : createLimiter(prefetchConcurrency);
+    const tasks: PrefetchTask[] = [];
     const limit = Math.max(1, Math.floor(ioSizeMax / this.cache.blockSize()));
     missing.sort((a, b) => b - a);
     for (let i = 0; i < missing.length;) {
@@ -197,11 +196,11 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
       while (i < missing.length && i - first < limit && missing[i] === missing[i - 1] - 1) i++;
       const blocks = missing.slice(first, i);
       tasks.push(async () => {
-        const batch = new BlockBatch(this.backend, ioSizeMax, schedule);
+        const batch = new BlockBatch(this.backend, ioSizeMax, this.cache.limitNetwork, limitPrefetch);
         await Promise.all(
           blocks.map((block) => {
             const { start, end } = this.getBlockRange(block, fileSize);
-            return this.cache.prefetch(this.getBlockKey(block), batch.fetch(start, end), fileSize, signal);
+            return this.cache.prefetch(this.getBlockKey(block), batch.fetch(start, end), fileSize, signal, batch);
           })
         );
       });

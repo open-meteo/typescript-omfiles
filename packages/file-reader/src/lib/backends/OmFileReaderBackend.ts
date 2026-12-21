@@ -1,4 +1,13 @@
 import type { OffsetSize } from "../types";
+
+export interface ReadIoOptions {
+  signal?: AbortSignal;
+  ioSizeMax: number;
+  prefetchConcurrency: number;
+}
+
+export type PrefetchTask = () => Promise<void>;
+
 export interface OmFileReaderBackend {
   /**
    * Get bytes from the backend at the specified offset and size
@@ -26,15 +35,10 @@ export interface OmFileReaderBackend {
     size: number,
     signal?: AbortSignal,
     seen?: Set<number>
-  ): Promise<(() => Promise<void>)[]>;
+  ): Promise<PrefetchTask[]>;
 
   /** Optionally plan all ranges together to merge adjacent cache misses. */
-  collectPrefetchRanges?(
-    ranges: OffsetSize[],
-    signal?: AbortSignal,
-    ioSizeMax?: number,
-    concurrency?: number
-  ): Promise<(() => Promise<void>)[]>;
+  collectPrefetchRanges?(ranges: OffsetSize[], options: ReadIoOptions): Promise<PrefetchTask[]>;
 
   /**
    * Get the total size of the file in bytes
@@ -46,4 +50,18 @@ export interface OmFileReaderBackend {
    * Close the backend and release any resources
    */
   close(): Promise<void>;
+}
+
+/** Adapt backends that still plan one range at a time. */
+export async function planPrefetch(backend: OmFileReaderBackend, ranges: OffsetSize[], options: ReadIoOptions) {
+  if (backend.collectPrefetchRanges) return backend.collectPrefetchRanges(ranges, options);
+  const tasks: PrefetchTask[] = [];
+  if (backend.collectPrefetchTasks) {
+    const seen = new Set<number>();
+    for (const { offset, size } of ranges) {
+      const next = await backend.collectPrefetchTasks(offset, size, options.signal, seen);
+      for (const task of next) tasks.push(task);
+    }
+  }
+  return tasks;
 }
