@@ -1,7 +1,6 @@
-import { describe, beforeAll, afterEach, it, expect, vi, type Mock, type MockInstance } from "vitest";
+import { describe, afterEach, it, expect, vi, type Mock, type MockInstance } from "vitest";
 import fs from "fs";
 import path from "path";
-import { initWasm } from "../lib/wasm";
 import { OmHttpBackend, OmHttpBackendPool } from "../lib/backends/OmHttpBackend";
 import { BrowserBlockCache } from "../lib/BrowserBlockCache";
 import { mockCacheStorage } from "./mockCacheStorage";
@@ -48,10 +47,6 @@ function headCount(fetchMock: FetchMock, url?: string): number {
 }
 
 describe("OmHttpBackend.withReader", () => {
-  beforeAll(async () => {
-    await initWasm();
-  });
-
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -114,10 +109,6 @@ describe("OmHttpBackendPool", () => {
       { start: 0, end: 2 },
     ] as Range[],
   } as const;
-
-  beforeAll(async () => {
-    await initWasm();
-  });
 
   afterEach(() => {
     vi.unstubAllGlobals();

@@ -1,8 +1,6 @@
 //! Allocation for callers of the legacy pointer-based JavaScript API.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-extern crate om_file_format_core;
-
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr;
 

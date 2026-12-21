@@ -1,5 +1,4 @@
-import { describe, beforeAll, afterEach, it, expect, beforeEach, vi } from "vitest";
-import { initWasm, WasmModule } from "../lib/wasm";
+import { describe, afterEach, it, expect, beforeEach, vi } from "vitest";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
 import { OmDataType, Range } from "../lib/types";
@@ -119,17 +118,12 @@ describe("runLimited with AbortSignal", () => {
 // OmFileReader read operations with AbortSignal
 // ---------------------------------------------------------------------------
 describe("OmFileReader abort signal support", () => {
-  let wasm: WasmModule;
   let innerBackend: FileBackendNode;
 
   const fullRange: Range[] = [
     { start: 0, end: 5 },
     { start: 0, end: 5 },
   ];
-
-  beforeAll(async () => {
-    wasm = await initWasm();
-  });
 
   beforeEach(() => {
     const testFilePath = path.join(__dirname, "../../test-data/read_test.om");
@@ -143,8 +137,7 @@ describe("OmFileReader abort signal support", () => {
   // -- Pre-aborted signal --------------------------------------------------
 
   it("read() should throw immediately with an already-aborted signal", async () => {
-    const reader = new OmFileReader(innerBackend, wasm);
-    await reader.initialize();
+    const reader = await OmFileReader.create(innerBackend);
 
     const controller = new AbortController();
     controller.abort();
@@ -161,8 +154,7 @@ describe("OmFileReader abort signal support", () => {
   });
 
   it("readInto() should throw immediately with an already-aborted signal", async () => {
-    const reader = new OmFileReader(innerBackend, wasm);
-    await reader.initialize();
+    const reader = await OmFileReader.create(innerBackend);
 
     const controller = new AbortController();
     controller.abort();
@@ -181,8 +173,7 @@ describe("OmFileReader abort signal support", () => {
   });
 
   it("readPrefetch() should throw immediately with an already-aborted signal", async () => {
-    const reader = new OmFileReader(innerBackend, wasm);
-    await reader.initialize();
+    const reader = await OmFileReader.create(innerBackend);
 
     const controller = new AbortController();
     controller.abort();
@@ -227,8 +218,7 @@ describe("OmFileReader abort signal support", () => {
     const controller = new AbortController();
     const delayBackend = new AsyncDelayBackend(innerBackend);
 
-    const reader = new OmFileReader(delayBackend, wasm);
-    await reader.initialize();
+    const reader = await OmFileReader.create(delayBackend);
 
     const result = await reader.read({
       type: OmDataType.FloatArray,
@@ -253,15 +243,13 @@ describe("OmFileReader abort signal support", () => {
     ];
 
     // Without signal
-    const reader1 = new OmFileReader(innerBackend, wasm);
-    await reader1.initialize();
+    const reader1 = await OmFileReader.create(innerBackend);
     const withoutSignal = await reader1.read({ type: OmDataType.FloatArray, ranges });
     reader1.dispose();
 
     // With non-aborted signal
     const controller = new AbortController();
-    const reader2 = new OmFileReader(innerBackend, wasm);
-    await reader2.initialize();
+    const reader2 = await OmFileReader.create(innerBackend);
     const withSignal = await reader2.read({
       type: OmDataType.FloatArray,
       ranges,

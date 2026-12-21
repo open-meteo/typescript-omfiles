@@ -6,5 +6,4 @@ export { BlockCacheBackend } from "./lib/backends/BlockCacheBackend";
 export { BrowserBlockCache } from "./lib/BrowserBlockCache";
 export { BlockCache, BlockFetch, LruBlockCache } from "./lib/BlockCache";
 export { OmFileReaderBackend } from "./lib/backends/OmFileReaderBackend";
-export { initWasm, getWasmModule } from "./lib/wasm";
 export * from "./lib/types";
