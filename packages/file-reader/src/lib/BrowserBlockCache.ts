@@ -1,6 +1,6 @@
-import { BlockCache, BlockFetch } from "./BlockCache";
+import { BlockCache, BlockFetch, type BlockLookups, DEFAULT_BLOCK_SIZE } from "./BlockCache";
 import { InflightFetches } from "./InflightFetches";
-import { throwIfAborted } from "./utils";
+import { createLimiter, type TaskLimiter, throwIfAborted, validatePositiveInteger } from "./utils";
 
 /** Summary statistics for the cache */
 export interface CacheStats {
@@ -37,6 +37,9 @@ export interface BrowserBlockCacheOptions {
   /** When evicting, remove this fraction of maxBytes to avoid frequent evictions. Default: 0.1 */
   evictionFraction?: number;
 
+  /** Maximum concurrent network requests across the cache. Must be a positive integer. Defaults to 10.
+   * Browser storage lookups have a separate concurrency limit.
+   */
   maxConcurrentFetches?: number;
 }
 
@@ -72,12 +75,9 @@ export class BrowserBlockCache implements BlockCache<string> {
   /** Cached reference to the opened Cache object */
   private cachePromise: Promise<Cache> | null = null;
 
-  /** Maximum concurrent fetch operations */
-  private readonly maxConcurrentFetches: number;
-  /** Currently active fetch count */
-  private activeFetches = 0;
-  /** Queue of pending fetch operations */
-  private readonly fetchQueue: (() => void)[] = [];
+  readonly limitNetwork: TaskLimiter;
+  // Limit Cache API work independently so a large prefetch cannot flood the browser.
+  private readonly limitCacheLookup = createLimiter(16);
 
   constructor(options: BrowserBlockCacheOptions = {}) {
     // Guard early to make misuse in SSR or non-Cache environments immediate and clear
@@ -86,12 +86,13 @@ export class BrowserBlockCache implements BlockCache<string> {
         "BrowserBlockCache is browser-only. Import it dynamically in the client (e.g. inside onMount())."
       );
     }
-    this._blockSize = options.blockSize ?? 64 * 1024;
+    this._blockSize = options.blockSize ?? DEFAULT_BLOCK_SIZE;
+    validatePositiveInteger(this._blockSize, "Block size");
     this.cacheName = options.cacheName ?? "om-file-cache";
     this.memCacheTtlMs = options.memCacheTtlMs ?? 1000;
     this.maxBytes = options.maxBytes ?? 1024 * 1024 * 1024; // 1GB default
     this.evictionFraction = options.evictionFraction ?? 0.1;
-    this.maxConcurrentFetches = options.maxConcurrentFetches ?? 10;
+    this.limitNetwork = createLimiter(options.maxConcurrentFetches ?? 10);
   }
 
   has(key: string, refresh = false): boolean {
@@ -109,7 +110,7 @@ export class BrowserBlockCache implements BlockCache<string> {
     const cache = await this.getCache();
     if (cache) {
       const url = this.resolveUrl(key);
-      const fileSize = (await cache.match(url))?.headers.get("X-Om-File-Size");
+      const fileSize = (await this.limitCacheLookup(() => cache.match(url)))?.headers.get("X-Om-File-Size");
       if (fileSize) {
         return parseInt(fileSize, 10);
       }
@@ -122,47 +123,8 @@ export class BrowserBlockCache implements BlockCache<string> {
    */
   private resolveUrl(key: string): string {
     const encodedKey = encodeURIComponent(key);
-    return `https://omfiles.local/cache/${encodedKey}`;
-  }
-
-  /**
-   * Acquires a fetch slot. Resolves when a slot is available.
-   */
-  private acquireFetchSlot(): Promise<void> {
-    if (this.activeFetches < this.maxConcurrentFetches) {
-      this.activeFetches++;
-      return Promise.resolve();
-    }
-
-    return new Promise<void>((resolve) => {
-      this.fetchQueue.push(resolve);
-    });
-  }
-
-  /**
-   * Releases a fetch slot and processes the next queued request.
-   */
-  private releaseFetchSlot(): void {
-    const next = this.fetchQueue.shift();
-    if (next) {
-      // Don't decrement, just hand off to the next waiter
-      next();
-    } else {
-      this.activeFetches--;
-    }
-  }
-
-  /**
-   * Executes a fetch function with concurrency limiting.
-   */
-  private async limitedFetch(fetchFn: BlockFetch, signal: AbortSignal): Promise<Uint8Array> {
-    await this.acquireFetchSlot();
-    try {
-      throwIfAborted(signal);
-      return await fetchFn(signal);
-    } finally {
-      this.releaseFetchSlot();
-    }
+    // A block index refers to different bytes for each block size.
+    return `https://omfiles.local/cache/${this._blockSize}/${encodedKey}`;
   }
 
   /** Opens the cache once and reuses the reference */
@@ -280,7 +242,13 @@ export class BrowserBlockCache implements BlockCache<string> {
     this.refreshEvictionTimer(url);
   }
 
-  async get(key: string, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal): Promise<Uint8Array> {
+  async get(
+    key: string,
+    fetchFn: BlockFetch,
+    fileSize?: number,
+    signal?: AbortSignal,
+    batch?: BlockLookups
+  ): Promise<Uint8Array> {
     throwIfAborted(signal);
     const url = this.resolveUrl(key);
 
@@ -294,27 +262,26 @@ export class BrowserBlockCache implements BlockCache<string> {
     return this.inflight.get(
       url,
       async (fetchSignal) => {
-        // Check browser Cache API
-        const cache = await this.getCache();
-
-        // Check browser Cache API
-        if (cache) {
-          const cached = await cache.match(url);
-
-          if (cached) {
-            const buffer = await cached.arrayBuffer();
-            const data = new Uint8Array(buffer);
-            this.setMemCache(url, data);
-            return data;
-          }
+        const cachePromise = this.getCache();
+        const lookup = this.limitCacheLookup(async () => (await cachePromise)?.match(url), fetchSignal);
+        batch?.waitFor(lookup);
+        const cached = await lookup;
+        if (cached) {
+          const data = new Uint8Array(await cached.arrayBuffer());
+          this.setMemCache(url, data);
+          return data;
         }
 
-        // Fetch from source with concurrency limiting
         throwIfAborted(fetchSignal);
-        const data = await this.limitedFetch(fetchFn, fetchSignal);
+        const data = await (batch ? fetchFn(fetchSignal) : this.limitNetwork(() => fetchFn(fetchSignal), fetchSignal));
+        const cache = await cachePromise;
         this.setMemCache(url, data);
         // Store in browser Cache API with metadata in headers
         if (cache) {
+          const createdAt = Date.now().toString();
+          const request = new Request(url, {
+            headers: { "X-Om-Block-Size": String(data.byteLength), "X-Om-Created-At": createdAt },
+          });
           const buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
 
           const response = new Response(buffer, {
@@ -324,14 +291,14 @@ export class BrowserBlockCache implements BlockCache<string> {
               "Content-Type": "application/octet-stream",
               "Content-Length": data.length.toString(),
               "X-Om-Block-Key": key.toString(),
-              "X-Om-Created-At": Date.now().toString(),
+              "X-Om-Created-At": createdAt,
             },
           });
           if (fileSize !== undefined) {
             response.headers.append("X-Om-File-Size", fileSize.toString());
           }
           cache
-            .put(url, response)
+            .put(request, response)
             .then(() => this.evictIfNeeded())
             .catch((err) => {
               console.error(`Could not write to cache: ${err}`);
@@ -343,8 +310,14 @@ export class BrowserBlockCache implements BlockCache<string> {
     );
   }
 
-  async prefetch(key: string, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal): Promise<void> {
-    await this.get(key, fetchFn, fileSize, signal).catch(() => {
+  async prefetch(
+    key: string,
+    fetchFn: BlockFetch,
+    fileSize?: number,
+    signal?: AbortSignal,
+    batch?: BlockLookups
+  ): Promise<void> {
+    await this.get(key, fetchFn, fileSize, signal, batch).catch(() => {
       // ignore errors during prefetch
     });
   }
