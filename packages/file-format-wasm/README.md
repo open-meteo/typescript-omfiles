@@ -17,4 +17,4 @@ buffers. For file access and typed array reads use `@openmeteo/file-reader`.
 
 ## License
 
-GPL-2.0-only
+MIT

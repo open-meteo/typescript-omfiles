@@ -115,4 +115,4 @@ const reader = await OmFileReader.create(backend);
 
 ## License
 
-GPL-2.0-only
+MIT
