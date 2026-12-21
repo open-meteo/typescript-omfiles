@@ -149,7 +149,7 @@ describe("WASM memory", () => {
     try {
       await reader.initialize();
       const selection = ranges.map((range) => ({ ...range }));
-      const prefetch = vi.spyOn(backend, "collectPrefetchTasks").mockImplementationOnce(() => {
+      const prefetch = vi.spyOn(backend, "collectPrefetchRanges").mockImplementationOnce(() => {
         selection[0].end = 1;
         reader.dispose();
         return Promise.resolve([]);

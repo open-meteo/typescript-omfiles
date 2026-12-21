@@ -226,8 +226,6 @@ export class MemoryHttpBackend implements OmFileReaderBackend {
     return this.loadFile();
   }
 
-  // No collectPrefetchTasks - prefetching has minor effect
-
   /**
    * Close the backend and release any resources
    */

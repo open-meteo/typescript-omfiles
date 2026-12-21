@@ -28,7 +28,7 @@ function selection(row: number, col: number, rows: number, cols: number) {
 
 it("decodes all-NaN FPX64 chunks without fetching empty ranges", async () => {
   const backend = Object.assign(new FileBackendNode(fixture), {
-    collectPrefetchTasks: vi.fn().mockResolvedValue([]),
+    collectPrefetchRanges: vi.fn().mockResolvedValue([]),
   });
   const reader = await openFixture(backend);
   const getBytes = vi.spyOn(backend, "getBytes");
@@ -38,7 +38,7 @@ it("decodes all-NaN FPX64 chunks without fetching empty ranges", async () => {
   expect(await reader.read(options)).toEqual(new Float64Array(10).fill(NaN));
   expect(getBytes).toHaveBeenCalledTimes(2);
   expect(getBytes.mock.calls.map(([, size]) => size)).not.toContain(0);
-  expect(backend.collectPrefetchTasks).not.toHaveBeenCalled();
+  expect(backend.collectPrefetchRanges).not.toHaveBeenCalled();
 });
 
 it.each([

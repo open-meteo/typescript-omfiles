@@ -1,4 +1,4 @@
-import { OmFileReaderBackend } from "./backends/OmFileReaderBackend";
+import type { OmFileReaderBackend, ReadIoOptions } from "./backends/OmFileReaderBackend";
 import {
   OffsetSize,
   OmDataType,
@@ -8,7 +8,7 @@ import {
   OmFileReadIntoOptions,
   OmFilePrefetchReadOptions,
 } from "./types";
-import { runLimited, throwIfAborted } from "./utils";
+import { DEFAULT_IO_SIZE_MAX, runLimited, throwIfAborted, validatePositiveInteger } from "./utils";
 import { initWasm, getWasmModule } from "./wasm";
 
 const textDecoder = new TextDecoder();
@@ -315,7 +315,7 @@ export class OmFileReader {
    *   - ranges: Array of dimension ranges to read.
    *   - prefetch: Whether to prefetch data (default: true).
    *   - intoSAB: Use SharedArrayBuffer for output (default: false).
-   *   - ioSizeMax: Maximum I/O size (default: 65536).
+   *   - ioSizeMax: Decoder and cache batching limit in bytes (default: 1 MiB).
    *   - ioSizeMerge: Merge threshold for I/O operations (default: 2048).
    */
   async read<T extends keyof OmDataTypeToTypedArray>(
@@ -349,14 +349,15 @@ export class OmFileReader {
   /** Warm the backend cache without decoding the selection. */
   async readPrefetch(options: OmFilePrefetchReadOptions): Promise<void> {
     this.validateSelection(options);
-    if (this.backend.collectPrefetchTasks) await this.execute(options);
+    if (this.backend.collectPrefetchRanges) await this.execute(options);
   }
 
   private validateSelection(
-    { ranges, signal }: OmFilePrefetchReadOptions,
+    { ranges, signal, prefetchConcurrency }: OmFilePrefetchReadOptions,
     type?: keyof OmDataTypeToTypedArray
   ): number {
     throwIfAborted(signal);
+    if (prefetchConcurrency !== undefined) validatePositiveInteger(prefetchConcurrency, "Prefetch concurrency");
     if (type !== undefined && this.dataType() !== type.valueOf()) {
       throw new Error(`Invalid data type: expected ${this.dataType()}, got ${type}`);
     }
@@ -383,15 +384,21 @@ export class OmFileReader {
     options: OmFilePrefetchReadOptions & { prefetch?: boolean },
     output?: TypedArray
   ): Promise<void> {
-    const { ranges, ioSizeMax = 65536n, ioSizeMerge = 2048n, prefetchConcurrency, signal } = options;
+    const {
+      ranges,
+      ioSizeMax = BigInt(DEFAULT_IO_SIZE_MAX),
+      ioSizeMerge = 2048n,
+      prefetchConcurrency = output ? 10 : 20,
+      signal,
+    } = options;
     const read = this.#wasm;
     const variable = this.#variable;
-    const tasks: (() => Promise<void>)[] = [];
-    const seen = output ? undefined : new Set<number>();
+    const io = { signal, ioSizeMax: Number(ioSizeMax), prefetchConcurrency };
+    const pending: OffsetSize[] = [];
     // Another read may overwrite the variable's planning scratch during I/O.
     // Only automatic prefetch can need the same bounds again after an await.
     let warm =
-      output && options.prefetch !== false && this.backend.collectPrefetchTasks
+      output && options.prefetch !== false && this.backend.collectPrefetchRanges
         ? ranges.map(({ start, end }) => ({ start, end }))
         : undefined;
     const selection = warm ?? ranges;
@@ -429,25 +436,28 @@ export class OmFileReader {
               ioSizeMax,
               ioSizeMerge,
               signal,
-              prefetchConcurrency: prefetchConcurrency ?? 10,
+              prefetchConcurrency,
             });
             warm = undefined;
             throwIfAborted(signal);
           }
-          const data = await this.getBytes(offset, size, signal);
+          const data = await this.getBytes(offset, size, io);
           this.#wasm.bytes.set(data, ptr);
         } else {
-          for (const task of await this.backend.collectPrefetchTasks!(offset, size, signal, seen)) tasks.push(task);
+          if (size) pending.push({ offset, size });
         }
         throwIfAborted(signal);
       }
     } finally {
       read.read_close(handle);
     }
-    if (tasks.length) await runLimited(tasks, prefetchConcurrency ?? 20, signal);
+    if (pending.length && this.backend.collectPrefetchRanges) {
+      const tasks = await this.backend.collectPrefetchRanges(pending, io);
+      if (tasks.length) await runLimited(tasks, prefetchConcurrency, signal);
+    }
   }
 
-  private async getBytes(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
+  private async getBytes(offset: number, size: number, io?: ReadIoOptions): Promise<Uint8Array> {
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -457,7 +467,7 @@ export class OmFileReader {
     ) {
       throw new RangeError("Invalid file range");
     }
-    const data = await this.backend.getBytes(offset, size, signal);
+    const data = await this.backend.getBytes(offset, size, io?.signal, io?.ioSizeMax);
     if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
     return data;
   }

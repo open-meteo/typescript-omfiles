@@ -64,6 +64,11 @@ const point = await http.withReader(cache, (reader) => {
 console.log(point);
 ```
 
+The reader fetches adjacent missing blocks together and caches each block
+separately. By default, it groups up to 1 MiB (`ioSizeMax`) per request using
+32 KiB blocks. Smaller blocks can reduce unused downloads for small map views
+but may increase the number of requests.
+
 For small files, `new MemoryHttpBackend({ url })` downloads the entire file into memory and works with `OmFileReader.create`.
 
 ## Development

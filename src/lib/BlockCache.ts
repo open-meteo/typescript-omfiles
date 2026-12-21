@@ -1,5 +1,7 @@
 import { InflightFetches } from "./InflightFetches";
-import { throwIfAborted } from "./utils";
+import { type TaskLimiter, throwIfAborted, validatePositiveInteger } from "./utils";
+
+export const DEFAULT_BLOCK_SIZE = 32 * 1024;
 
 export type KeyKind = "string" | "bigint";
 
@@ -10,12 +12,20 @@ export type KeyKind = "string" | "bigint";
  */
 export type BlockFetch = (signal: AbortSignal) => Promise<Uint8Array>;
 
+/** A cache can defer grouping network misses until its persistent lookups settle. */
+export interface BlockLookups {
+  waitFor(lookup: Promise<unknown>): void;
+}
+
 /**
  * Interface for a block-level cache.
  * Implementations can be in-memory, persistent, or leverage browser APIs.
  */
 export interface BlockCache<K = bigint> {
   keyKind: KeyKind;
+
+  /** Applied once per merged request by the caching backend. */
+  readonly limitNetwork?: TaskLimiter;
 
   /** Check memory residency. Prefetch also refreshes the eviction order on a hit. */
   has?(key: K, refresh?: boolean): boolean;
@@ -28,13 +38,13 @@ export interface BlockCache<K = bigint> {
    * `signal` is the caller's: aborting it rejects this call, and cancels the
    * fetch if no other caller is waiting on it.
    */
-  get(key: K, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal): Promise<Uint8Array>;
+  get(key: K, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal, batch?: BlockLookups): Promise<Uint8Array>;
 
   /** Retrieves the total size of the cached file corresponding to key, if cached */
   size(key: K): Promise<number | undefined>;
 
   /** Optionally starts fetching a block into the cache without blocking. */
-  prefetch(key: K, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal): Promise<void>;
+  prefetch(key: K, fetchFn: BlockFetch, fileSize?: number, signal?: AbortSignal, batch?: BlockLookups): Promise<void>;
 
   /** Clears the cache contents. */
   clear(): void | Promise<void>;
@@ -47,7 +57,13 @@ export class LruBlockCache implements BlockCache {
   private readonly cache = new Map<bigint, Uint8Array>();
   private readonly inflight = new InflightFetches<bigint>();
 
-  constructor(blockSize: number = 64 * 1024, maxBlocks = 256) {
+  /** @param maxBlocks Defaults to the number of blocks that fit in 16 MiB, with a minimum of one. */
+  constructor(
+    blockSize: number = DEFAULT_BLOCK_SIZE,
+    maxBlocks = Math.max(1, Math.floor((16 * 1024 * 1024) / blockSize))
+  ) {
+    validatePositiveInteger(blockSize, "Block size");
+    validatePositiveInteger(maxBlocks, "Block count");
     this._blockSize = blockSize;
     this.maxBlocks = maxBlocks;
   }

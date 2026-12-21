@@ -33,7 +33,7 @@ describe("OmFileReader", () => {
     const cache = new LruBlockCache(16);
     const cached = BlockCacheBackend.withBigIntKeys(backend, cache, 0n);
     reader = await OmFileReader.create(cached);
-    const collect = vi.spyOn(cached, "collectPrefetchTasks");
+    const collect = vi.spyOn(cached, "collectPrefetchRanges");
     const prefetch = vi.spyOn(cache, "prefetch");
     const fetch = vi.spyOn(backend, "getBytes");
     const options = {
@@ -42,12 +42,13 @@ describe("OmFileReader", () => {
         { start: 0, end: 5 },
         { start: 0, end: 5 },
       ],
+      prefetchConcurrency: 2,
       ioSizeMax: 1n,
       ioSizeMerge: 0n,
     };
     const expected = Float32Array.from({ length: 25 }, (_, i) => i);
     expect(await reader.read(options)).toEqual(expected);
-    expect(collect).toHaveBeenCalled();
+    expect(collect).toHaveBeenCalledTimes(1);
     expect(prefetch).toHaveBeenCalled();
     expect(new Set(prefetch.mock.calls.map(([key]) => key)).size).toBe(prefetch.mock.calls.length);
 
@@ -61,7 +62,58 @@ describe("OmFileReader", () => {
     expect(await reader.read({ ...options, prefetch: false })).toEqual(expected);
     expect(collect).not.toHaveBeenCalled();
     await reader.readPrefetch(options);
-    expect(collect).toHaveBeenCalled();
+    expect(collect).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["read", "readPrefetch"] as const)("limits concurrent backend requests during %s", async (mode) => {
+    reader = await OmFileReader.create(BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(4), 0n));
+    let active = 0,
+      peak = 0;
+    const getBytes = backend.getBytes.bind(backend);
+    vi.spyOn(backend, "getBytes").mockImplementation(async (...args) => {
+      peak = Math.max(peak, ++active);
+      try {
+        return await getBytes(...args);
+      } finally {
+        active--;
+      }
+    });
+    const options = {
+      ranges: [
+        { start: 0, end: 5 },
+        { start: 0, end: 5 },
+      ],
+      prefetchConcurrency: 2,
+      ioSizeMax: 4n,
+    };
+    if (mode === "read") await reader.read({ ...options, type: OmDataType.FloatArray });
+    else await reader.readPrefetch(options);
+    expect(peak).toBe(2);
+  });
+
+  it("uses the same I/O limit for decoder reads and cache misses with and without prefetch", async () => {
+    const cache = new LruBlockCache(16);
+    const cached = BlockCacheBackend.withBigIntKeys(backend, cache, 0n);
+    reader = await OmFileReader.create(cached);
+    const fetch = vi.spyOn(backend, "getBytes");
+    const options = {
+      type: OmDataType.FloatArray as const,
+      ranges: [
+        { start: 0, end: 5 },
+        { start: 0, end: 5 },
+      ],
+    };
+    for (const ioSizeMax of [undefined, 32n, 1n]) {
+      const limit = ioSizeMax ?? 1048576n;
+      for (const mode of ["prefetch", "read", "direct"]) {
+        cache.clear();
+        fetch.mockClear();
+        if (mode === "prefetch") await reader.readPrefetch({ ...options, ioSizeMax });
+        else await reader.read({ ...options, ioSizeMax, prefetch: mode === "read" });
+        expect(fetch).toHaveBeenCalled();
+        for (const [, size] of fetch.mock.calls) expect(size).toBeLessThanOrEqual(Math.max(16, Number(limit)));
+      }
+    }
   });
 
   it("rejects truncated child metadata", async () => {
