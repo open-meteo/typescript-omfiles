@@ -18,7 +18,10 @@ export interface OmFileReaderBackend {
    */
   getBytes(offset: number, size: number, signal?: AbortSignal, ioSizeMax?: number): Promise<Uint8Array>;
 
-  /** A hint to skip speculative prefetch. Reads still go through getBytes. */
+  /** Borrow a resident range for immediate use, or return undefined to fall back to getBytes. */
+  getCachedBytes?(offset: number, size: number): Uint8Array | undefined;
+
+  /** A hint to skip speculative prefetch, including ranges spanning multiple blocks. */
   isCached?(offset: number, size: number): boolean;
 
   /** Optionally plan all ranges together to merge adjacent cache misses. */

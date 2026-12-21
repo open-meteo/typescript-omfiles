@@ -35,6 +35,17 @@ describe("LruBlockCache", () => {
     expect(explicit.has(0n)).toBe(true);
   });
 
+  it("refreshes eviction order on a synchronous hit", async () => {
+    const cache = new LruBlockCache(16, 2);
+    const fetch = () => Promise.resolve(bytes);
+    await cache.get(0n, fetch);
+    await cache.get(1n, fetch);
+    expect(cache.getCached(0n)).toBe(bytes);
+    await cache.get(2n, fetch);
+    expect(cache.has(0n)).toBe(true);
+    expect(cache.has(1n)).toBe(false);
+  });
+
   it("rejects an already aborted caller when the block is cached", async () => {
     const cache = new LruBlockCache();
     const fetch = vi.fn(() => Promise.resolve(bytes));
@@ -66,6 +77,26 @@ describe("BrowserBlockCache", () => {
     expect(() => new BrowserBlockCache({ blockSize: size })).toThrow(RangeError);
     expect(() => new LruBlockCache(size)).toThrow(RangeError);
     expect(() => new LruBlockCache(16, size)).toThrow(RangeError);
+  });
+
+  it("refreshes the memory lifetime on a hit and falls back to persistent storage after expiry", async () => {
+    const ttl = 100;
+    cache = new BrowserBlockCache({ memCacheTtlMs: ttl });
+    vi.useFakeTimers();
+    try {
+      const fetch = vi.fn(() => Promise.resolve(bytes));
+      await cache.get("0", fetch);
+      vi.advanceTimersByTime(ttl / 2);
+      expect(cache.getCached("0")).toBe(bytes);
+      vi.advanceTimersByTime(ttl / 2);
+      expect(cache.has("0")).toBe(true);
+      vi.advanceTimersByTime(ttl / 2);
+      expect(cache.getCached("0")).toBeUndefined();
+      expect(await cache.get("0", fetch)).toEqual(bytes);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects an already aborted caller even when the block is in memory", async () => {

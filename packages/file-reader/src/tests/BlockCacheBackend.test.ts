@@ -47,12 +47,17 @@ describe("BlockCacheBackend – shared block fetches", () => {
   it("uses the same file-relative boundaries for reads, residency and prefetch", async () => {
     const bytes = Uint8Array.from({ length: 35 }, (_, i) => i);
     const cached = BlockCacheBackend.withBigIntKeys(new FileBackend(bytes), new LruBlockCache(16), 0n);
+    expect(cached.getCachedBytes(3, 16)).toBeUndefined();
     const tasks = await cached.collectPrefetchRanges([{ offset: 3, size: 16 }]);
     await Promise.all(tasks.map((task) => task()));
     expect(cached.isCached(3, 16)).toBe(true);
     expect(cached.isCached(2, 17)).toBe(false);
     expect(cached.isCached(3, 17)).toBe(false);
+    expect(cached.getCachedBytes(3, 16)).toEqual(bytes.slice(3, 19));
+    expect(cached.getCachedBytes(0, 3)).toBeUndefined();
     expect(await cached.getBytes(1, 32)).toEqual(bytes.slice(1, 33));
+    expect(cached.getCachedBytes(1, 2)).toEqual(bytes.slice(1, 3));
+    expect(cached.getCachedBytes(2, 2)).toBeUndefined();
   });
 
   it("schedules only missing blocks once per operation, even for overlapping ranges", async () => {

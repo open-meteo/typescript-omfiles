@@ -4,6 +4,7 @@ import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
 import { runInNewContext } from "node:vm";
 import { CompressionType, OmDataType, Range, TypedArray } from "../lib/types";
+import { FileBackend } from "../lib/backends/FileBackend";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
 import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
 import { LruBlockCache } from "../lib/BlockCache";
@@ -28,6 +29,50 @@ describe("OmFileReader", () => {
   afterEach(async () => {
     reader.dispose();
     await backend.close();
+  });
+
+  it.each([FileBackend, FileBackendNode])("borrows a range within a supplied byte view (%#)", (Backend) => {
+    const bytes = Uint8Array.of(0, 1, 2, 3, 4);
+    const file = new Backend(bytes.subarray(1, 4));
+    const range = file.getCachedBytes(1, 2);
+    expect(range).toEqual(Uint8Array.of(2, 3));
+    expect(range?.buffer).toBe(bytes.buffer);
+  });
+
+  it("reads a resident index and payload without asynchronous requests", async () => {
+    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n);
+    reader = await OmFileReader.create(cached);
+    const getBytes = vi.spyOn(cached, "getBytes");
+    const options = {
+      type: OmDataType.FloatArray as const,
+      ranges: [
+        { start: 0, end: 1 },
+        { start: 0, end: 5 },
+      ],
+    };
+    expect(await reader.read(options)).toEqual(Float32Array.of(0, 1, 2, 3, 4));
+    expect(getBytes).not.toHaveBeenCalled();
+
+    vi.spyOn(cached, "getCachedBytes").mockReturnValueOnce(new Uint8Array(0));
+    await expect(reader.read(options)).rejects.toThrow(/incomplete file range/);
+  });
+
+  it("allows immediate cancellation before a resident read writes the output", async () => {
+    reader = await OmFileReader.create(BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n));
+    const controller = new AbortController();
+    const output = Float32Array.of(-1);
+    const read = reader.readInto({
+      type: OmDataType.FloatArray,
+      ranges: [
+        { start: 0, end: 1 },
+        { start: 0, end: 1 },
+      ],
+      output,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(read).rejects.toBe(controller.signal.reason);
+    expect(output[0]).toBe(-1);
   });
 
   it("prefetches cold payloads once and skips the extra traversal on warm reads", async () => {
