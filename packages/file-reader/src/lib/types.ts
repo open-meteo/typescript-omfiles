@@ -11,6 +11,7 @@ export interface OffsetSize {
 export interface OmFilePrefetchReadOptions {
   ranges: Range[];
   prefetchConcurrency?: number;
+  /** Decoder and cache batching limit in bytes. Defaults to 1 MiB. A single chunk or cache block may exceed it. */
   ioSizeMax?: bigint;
   ioSizeMerge?: bigint;
   signal?: AbortSignal;

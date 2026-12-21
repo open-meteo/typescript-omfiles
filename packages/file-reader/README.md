@@ -81,8 +81,11 @@ const arr = await reader.read({ type: OmDataType.FloatArray, ranges });
 console.log(arr);
 ```
 
-The reader groups adjacent missing blocks into range requests of up to 1 MiB
-and caches each block separately. Cached blocks and gaps separate requests.
+The `ioSizeMax` option on `read`, `readInto` and `readPrefetch` limits both
+decoder reads and the size of merged cache requests. It defaults to 1 MiB
+(`1048576n`). Individual chunks and cache blocks are never split, so a smaller
+limit still allows one chunk or block per request. The reader caches each block
+separately and only merges adjacent misses.
 The default block size is 32 KiB for both caches. The in-memory LRU holds
 512 blocks by default (16 MiB).
 

@@ -9,7 +9,7 @@ import {
   Range,
   OmFilePrefetchReadOptions,
 } from "./types";
-import { runLimited, throwIfAborted } from "./utils";
+import { DEFAULT_IO_SIZE_MAX, runLimited, throwIfAborted } from "./utils";
 import { WasmModule, initWasm, getWasmModule } from "./wasm";
 
 // The intrinsic getter works across realms and ignores custom Symbol.toStringTag values.
@@ -430,7 +430,7 @@ export class OmFileReader {
    *   - ranges: Array of dimension ranges to read.
    *   - prefetch: Whether to prefetch data (default: true).
    *   - intoSAB: Use SharedArrayBuffer for output (default: false).
-   *   - ioSizeMax: Maximum I/O size (default: 65536).
+   *   - ioSizeMax: Decoder and cache batching limit in bytes (default: 1 MiB).
    *   - ioSizeMerge: Merge threshold for I/O operations (default: 2048).
    */
   async read<T extends keyof OmDataTypeToTypedArray>(
@@ -469,7 +469,7 @@ export class OmFileReader {
       ranges,
       prefetch = true,
       prefetchConcurrency = 10,
-      ioSizeMax = BigInt(65536),
+      ioSizeMax = BigInt(DEFAULT_IO_SIZE_MAX),
       ioSizeMerge = BigInt(2048),
       signal,
     } = options;
@@ -479,7 +479,7 @@ export class OmFileReader {
       ioSizeMax,
       ioSizeMerge,
       async (decoderPtr) => {
-        await this.decode(decoderPtr, output, signal, prefetch ? prefetchConcurrency : undefined);
+        await this.decode(decoderPtr, output, Number(ioSizeMax), signal, prefetch ? prefetchConcurrency : undefined);
       },
       signal
     );
@@ -490,7 +490,13 @@ export class OmFileReader {
    * without decoding them or copying them to a TypedArray.
    */
   async readPrefetch(options: OmFilePrefetchReadOptions): Promise<void> {
-    const { ranges, prefetchConcurrency = 20, ioSizeMax = BigInt(65536), ioSizeMerge = BigInt(2048), signal } = options;
+    const {
+      ranges,
+      prefetchConcurrency = 20,
+      ioSizeMax = BigInt(DEFAULT_IO_SIZE_MAX),
+      ioSizeMerge = BigInt(2048),
+      signal,
+    } = options;
 
     this.validateSelection(options);
     if (!this.backend.collectPrefetchRanges && !this.backend.collectPrefetchTasks) return;
@@ -499,7 +505,7 @@ export class OmFileReader {
       ioSizeMax,
       ioSizeMerge,
       async (decoderPtr) => {
-        await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
+        await this.decodePrefetch(decoderPtr, Number(ioSizeMax), prefetchConcurrency, signal);
       },
       signal
     );
@@ -532,7 +538,12 @@ export class OmFileReader {
     return count;
   }
 
-  private async decodePrefetch(decoderPtr: number, concurrency = 10, signal?: AbortSignal): Promise<void> {
+  private async decodePrefetch(
+    decoderPtr: number,
+    ioSizeMax: number,
+    concurrency = 10,
+    signal?: AbortSignal
+  ): Promise<void> {
     if (!this.backend.collectPrefetchRanges && !this.backend.collectPrefetchTasks) return;
 
     const ranges: OffsetSize[] = [];
@@ -541,6 +552,7 @@ export class OmFileReader {
 
     await this._iterateDataBlocks(
       decoderPtr,
+      ioSizeMax,
       async (dataReadPtr) => {
         const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
         const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
@@ -558,7 +570,7 @@ export class OmFileReader {
 
     const allTasks =
       ranges.length && this.backend.collectPrefetchRanges
-        ? await this.backend.collectPrefetchRanges(ranges, signal)
+        ? await this.backend.collectPrefetchRanges(ranges, signal, ioSizeMax)
         : individualTasks;
     if (allTasks.length > 0) {
       await runLimited(allTasks, concurrency, signal);
@@ -568,6 +580,7 @@ export class OmFileReader {
   private async decode(
     decoderPtr: number,
     outputArray: TypedArray,
+    ioSizeMax: number,
     signal?: AbortSignal,
     prefetchConcurrency?: number
   ): Promise<void> {
@@ -582,6 +595,7 @@ export class OmFileReader {
       this.wasm.setValue(errorPtr, this.wasm.ERROR_OK, "i32");
       await this._iterateDataBlocks(
         decoderPtr,
+        ioSizeMax,
         async (dataReadPtr) => {
           const dataOffset = Number(this.wasm.getValue(dataReadPtr, "i64"));
           const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
@@ -595,13 +609,14 @@ export class OmFileReader {
             (this.backend.collectPrefetchRanges ?? this.backend.collectPrefetchTasks) &&
             !this.backend.isCached?.(dataOffset, dataCount)
           ) {
-            await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);
+            await this.decodePrefetch(decoderPtr, ioSizeMax, prefetchConcurrency, signal);
             prefetchConcurrency = undefined;
             throwIfAborted(signal);
           }
 
           // Empty chunks decode to NaNs without a backend request.
-          const dataBlockPtr = dataCount === 0 ? 0 : await this._readDataBlock(dataOffset, dataCount, signal);
+          const dataBlockPtr =
+            dataCount === 0 ? 0 : await this._readDataBlock(dataOffset, dataCount, signal, ioSizeMax);
 
           try {
             const success = this.wasm.om_decoder_decode_chunks(
@@ -703,6 +718,7 @@ export class OmFileReader {
 
   private async _iterateDataBlocks(
     decoderPtr: number,
+    ioSizeMax: number,
     callback: (dataReadPtr: number, indexDataPtr: number, indexCount: bigint) => Promise<void>,
     signal?: AbortSignal
   ): Promise<void> {
@@ -719,7 +735,7 @@ export class OmFileReader {
         const indexCount = Number(this.wasm.getValue(indexReadPtr + 8, "i64"));
 
         // Get bytes for index-read
-        const indexDataPtr = await this._readDataBlock(indexOffset, indexCount, signal);
+        const indexDataPtr = await this._readDataBlock(indexOffset, indexCount, signal, ioSizeMax);
         let dataReadPtr = 0;
 
         try {
@@ -758,7 +774,7 @@ export class OmFileReader {
     return ptr;
   }
 
-  private fetchBlock(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
+  private fetchBlock(offset: number, size: number, signal?: AbortSignal, ioSizeMax?: number): Promise<Uint8Array> {
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -768,11 +784,16 @@ export class OmFileReader {
     ) {
       throw new RangeError("Invalid file range");
     }
-    return this.backend.getBytes(offset, size, signal);
+    return this.backend.getBytes(offset, size, signal, ioSizeMax);
   }
 
-  private async _readDataBlock(offset: number, size: number, signal?: AbortSignal): Promise<number> {
-    const data = await this.fetchBlock(offset, size, signal);
+  private async _readDataBlock(
+    offset: number,
+    size: number,
+    signal?: AbortSignal,
+    ioSizeMax?: number
+  ): Promise<number> {
+    const data = await this.fetchBlock(offset, size, signal, ioSizeMax);
     throwIfAborted(signal);
     return this.copyBlock(data, size);
   }

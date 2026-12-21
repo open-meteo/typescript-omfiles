@@ -65,6 +65,40 @@ describe("OmFileReader", () => {
     expect(collect).toHaveBeenCalled();
   });
 
+  it("uses the same I/O limit for decoder reads and cache misses with and without prefetch", async () => {
+    const cache = new LruBlockCache(16);
+    const cached = BlockCacheBackend.withBigIntKeys(backend, cache, 0n);
+    reader = await OmFileReader.create(cached);
+    const fetch = vi.spyOn(backend, "getBytes");
+    const plan = vi.spyOn(cached, "collectPrefetchRanges");
+    const init = vi.spyOn(wasm, "om_decoder_init");
+    const options = {
+      type: OmDataType.FloatArray as const,
+      ranges: [
+        { start: 0, end: 5 },
+        { start: 0, end: 5 },
+      ],
+    };
+    try {
+      for (const ioSizeMax of [undefined, 32n, 1n]) {
+        const limit = ioSizeMax ?? 1048576n;
+        for (const mode of ["prefetch", "read", "direct"]) {
+          cache.clear();
+          fetch.mockClear();
+          plan.mockClear();
+          if (mode === "prefetch") await reader.readPrefetch({ ...options, ioSizeMax });
+          else await reader.read({ ...options, ioSizeMax, prefetch: mode === "read" });
+          expect(init.mock.lastCall?.at(-1)).toBe(limit);
+          if (mode !== "direct") expect(plan.mock.lastCall?.[2]).toBe(Number(limit));
+          expect(fetch).toHaveBeenCalled();
+          for (const [, size] of fetch.mock.calls) expect(size).toBeLessThanOrEqual(Math.max(16, Number(limit)));
+        }
+      }
+    } finally {
+      init.mockRestore();
+    }
+  });
+
   it("should successfully initialize a reader", async () => {
     await expect(reader.initialize()).resolves.not.toThrow();
   });

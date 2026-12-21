@@ -2,8 +2,6 @@ import type { BlockFetch } from "./BlockCache";
 import type { OmFileReaderBackend } from "./backends/OmFileReaderBackend";
 import { throwIfAborted } from "./utils";
 
-export const MAX_RANGE_BYTES = 1024 * 1024;
-
 type Schedule = (fetch: BlockFetch, signal: AbortSignal) => Promise<Uint8Array>;
 
 interface Miss {
@@ -20,7 +18,10 @@ export class BlockBatch {
   private schedule: Schedule = (fetch, signal) => fetch(signal);
   private pending: Miss[] = [];
 
-  constructor(private readonly backend: OmFileReaderBackend) {}
+  constructor(
+    private readonly backend: OmFileReaderBackend,
+    private readonly ioSizeMax: number
+  ) {}
 
   /** Browser cache lookups must finish before grouping misses. The concurrency limit applies to merged requests. */
   prepare(lookup: Promise<unknown>, schedule: Schedule) {
@@ -50,7 +51,7 @@ export class BlockBatch {
       while (
         i < misses.length &&
         misses[i].start === misses[i - 1].end &&
-        misses[i].end - misses[first].start <= MAX_RANGE_BYTES
+        misses[i].end - misses[first].start <= this.ioSizeMax
       ) {
         i++;
       }

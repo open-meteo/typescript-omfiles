@@ -5,8 +5,9 @@ export interface OmFileReaderBackend {
    * @param offset The offset in bytes from the start of the file
    * @param size The number of bytes to read
    * @param signal Optional AbortSignal to cancel the operation
+   * @param ioSizeMax Maximum bytes to combine when batching cache misses
    */
-  getBytes(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array>;
+  getBytes(offset: number, size: number, signal?: AbortSignal, ioSizeMax?: number): Promise<Uint8Array>;
 
   /** A hint to skip speculative prefetch. Reads still go through getBytes. */
   isCached?(offset: number, size: number): boolean;
@@ -28,7 +29,11 @@ export interface OmFileReaderBackend {
   ): Promise<(() => Promise<void>)[]>;
 
   /** Optionally plan all ranges together to merge adjacent cache misses. */
-  collectPrefetchRanges?(ranges: OffsetSize[], signal?: AbortSignal): Promise<(() => Promise<void>)[]>;
+  collectPrefetchRanges?(
+    ranges: OffsetSize[],
+    signal?: AbortSignal,
+    ioSizeMax?: number
+  ): Promise<(() => Promise<void>)[]>;
 
   /**
    * Get the total size of the file in bytes

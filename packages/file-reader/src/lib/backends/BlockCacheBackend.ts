@@ -1,7 +1,7 @@
-import { BlockBatch, MAX_RANGE_BYTES } from "../BlockBatch";
+import { BlockBatch } from "../BlockBatch";
 import type { OffsetSize } from "../types";
 import { BlockCache } from "../BlockCache";
-import { throwIfAborted } from "../utils";
+import { DEFAULT_IO_SIZE_MAX, throwIfAborted } from "../utils";
 import { OmFileReaderBackend } from "./OmFileReaderBackend";
 
 /**
@@ -110,7 +110,12 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     return { start, end, data };
   }
 
-  async getBytes(offset: number, size: number, signal?: AbortSignal): Promise<Uint8Array> {
+  async getBytes(
+    offset: number,
+    size: number,
+    signal?: AbortSignal,
+    ioSizeMax = DEFAULT_IO_SIZE_MAX
+  ): Promise<Uint8Array> {
     throwIfAborted(signal);
     const fileSize = this.cachedCount ?? (await this.count(signal));
 
@@ -120,7 +125,7 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
       return (await data).subarray(offset - start, offset - start + size);
     }
 
-    const batch = new BlockBatch(this.backend);
+    const batch = new BlockBatch(this.backend, ioSizeMax);
     const output = new Uint8Array(size);
     const promises: Promise<void>[] = [];
     for (let block = first; block <= last; block++) {
@@ -158,11 +163,16 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     signal?: AbortSignal,
     seen?: Set<number>
   ): Promise<(() => Promise<void>)[]> {
-    return this.collectPrefetchRanges([{ offset, size }], signal, seen);
+    return this.collectPrefetchRanges([{ offset, size }], signal, DEFAULT_IO_SIZE_MAX, seen);
   }
 
   /** Plan across decoder ranges so their boundaries do not split contiguous reads. */
-  async collectPrefetchRanges(ranges: OffsetSize[], signal?: AbortSignal, seen = new Set<number>()) {
+  async collectPrefetchRanges(
+    ranges: OffsetSize[],
+    signal?: AbortSignal,
+    ioSizeMax = DEFAULT_IO_SIZE_MAX,
+    seen = new Set<number>()
+  ) {
     throwIfAborted(signal);
     const fileSize = this.cachedCount ?? (await this.count(signal));
     const missing: number[] = [];
@@ -176,14 +186,14 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     }
 
     const tasks: (() => Promise<void>)[] = [];
-    const limit = Math.max(1, Math.floor(MAX_RANGE_BYTES / this.cache.blockSize()));
+    const limit = Math.max(1, Math.floor(ioSizeMax / this.cache.blockSize()));
     missing.sort((a, b) => b - a);
     for (let i = 0; i < missing.length;) {
       const first = i++;
       while (i < missing.length && i - first < limit && missing[i] === missing[i - 1] - 1) i++;
       const blocks = missing.slice(first, i);
       tasks.push(async () => {
-        const batch = new BlockBatch(this.backend);
+        const batch = new BlockBatch(this.backend, ioSizeMax);
         await Promise.all(
           blocks.map((block) => {
             const { start, end } = this.getBlockRange(block, fileSize);

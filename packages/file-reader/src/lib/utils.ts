@@ -1,3 +1,5 @@
+export const DEFAULT_IO_SIZE_MAX = 1024 * 1024;
+
 /**
  * Throws the signal's abort reason if the signal has been aborted.
  * Uses the standard DOMException with name "AbortError" as fallback.
