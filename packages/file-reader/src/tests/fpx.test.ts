@@ -1,6 +1,5 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
-import { initWasm } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
 import { OmDataType } from "../lib/types";
@@ -9,12 +8,11 @@ import { OmDataType } from "../lib/types";
 const fixture = path.join(__dirname, "../../test-data/fpx-f64-17x19.om");
 
 async function openFixture(backend = new FileBackendNode(fixture)) {
-  const reader = new OmFileReader(backend, await initWasm());
+  const reader = await OmFileReader.create(backend);
   onTestFinished(async () => {
     reader.dispose();
     await backend.close();
   });
-  await reader.initialize();
   return reader;
 }
 
@@ -32,11 +30,13 @@ it("decodes all-NaN FPX64 chunks without fetching empty ranges", async () => {
   const backend = Object.assign(new FileBackendNode(fixture), {
     collectPrefetchRanges: vi.fn().mockResolvedValue([]),
   });
-  const getBytes = vi.spyOn(backend, "getBytes");
   const reader = await openFixture(backend);
+  const getBytes = vi.spyOn(backend, "getBytes");
   const options = selection(15, 14, 2, 5);
   await reader.readPrefetch(options);
+  expect(getBytes).toHaveBeenCalledTimes(1); // Only the chunk index.
   expect(await reader.read(options)).toEqual(new Float64Array(10).fill(NaN));
+  expect(getBytes).toHaveBeenCalledTimes(2);
   expect(getBytes.mock.calls.map(([, size]) => size)).not.toContain(0);
   expect(backend.collectPrefetchRanges).not.toHaveBeenCalled();
 });

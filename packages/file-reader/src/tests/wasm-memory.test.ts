@@ -1,8 +1,11 @@
-import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
-import { initWasm, WasmModule } from "../lib/wasm";
+import * as runtime from "../lib/wasm";
+import type { WasmModule } from "../lib/wasm";
 import { OmFileReader } from "../lib/OmFileReader";
 import { FileBackendNode } from "../lib/backends/FileBackendNode";
+import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
+import { LruBlockCache } from "../lib/BlockCache";
 import { OmDataType } from "../lib/types";
 
 const ranges = [
@@ -12,52 +15,66 @@ const ranges = [
 const expected = Float32Array.from({ length: 25 }, (_, i) => i);
 const fixture = path.join(__dirname, "../../test-data/read_test.om");
 
-// Inject failure at each allocation in a real operation, tracking owned pointers.
+// Inject failures into each allocation or handle creation at the WASM boundary.
 function trackAllocations(wasm: WasmModule, failAt = Infinity, throws = false) {
   const live = new Set<number>();
   let calls = 0;
-  let bytes = 0;
   const tracked = Object.create(wasm) as WasmModule;
-  tracked._malloc = (size) => {
+  const allocate = (create: () => number, owned = true) => {
     if (++calls === failAt) {
       if (throws) throw new Error("Injected allocation failure");
       return 0;
     }
-    bytes += size;
-    const ptr = wasm._malloc(size);
-    if (ptr) live.add(ptr);
+    const ptr = create();
+    if (owned && ptr > 0) live.add(ptr);
     return ptr;
   };
-  tracked._free = (ptr) => {
-    if (ptr) {
-      expect(live.delete(ptr), `free of unowned pointer ${ptr}`).toBe(true);
-      wasm._free(ptr);
-    }
+  tracked.variable_new = () => allocate(() => wasm.variable_new());
+  tracked.variable_buffer = (...args) => allocate(() => wasm.variable_buffer(...args), false);
+  tracked.variable_validate = (...args) => allocate(() => wasm.variable_validate(...args), false);
+  tracked.read_open = (...args) => allocate(() => wasm.read_open(...args));
+  tracked.read_close = (ptr) => {
+    expect(live.delete(ptr), `close of unowned read ${ptr}`).toBe(true);
+    wasm.read_close(ptr);
   };
-  return { wasm: tracked, live, calls: () => calls, bytes: () => bytes };
+  tracked.variable_close = (ptr) => {
+    expect(live.delete(ptr), `close of unowned variable ${ptr}`).toBe(true);
+    wasm.variable_close(ptr);
+  };
+  vi.spyOn(runtime, "loadWasm").mockResolvedValue(tracked);
+  return { wasm: tracked, live, calls: () => calls };
+}
+
+function growMemory(wasm: WasmModule) {
+  const handle = wasm.variable_new();
+  expect(handle).toBeGreaterThan(0);
+  try {
+    expect(wasm.variable_buffer(handle, wasm.bytes.byteLength)).toBeGreaterThan(0);
+  } finally {
+    wasm.variable_close(handle);
+  }
 }
 
 describe("WASM memory", () => {
   let wasm: WasmModule;
   beforeAll(async () => {
-    wasm = await initWasm();
+    wasm = await runtime.loadWasm();
   });
+  afterEach(() => vi.restoreAllMocks());
 
   it("starts at 16 MiB and decodes correctly when an allocation grows memory", async () => {
-    expect(wasm.HEAPU8.byteLength).toBe(16 * 1024 * 1024);
+    expect(wasm.bytes.byteLength).toBe(16 * 1024 * 1024);
     const backend = new FileBackendNode(fixture);
-    const reader = new OmFileReader(backend, wasm);
+    const reader = await OmFileReader.create(backend);
     try {
-      await reader.initialize();
-      const oldHeap = wasm.HEAPU8;
-      const large = wasm._malloc(oldHeap.byteLength);
-      expect(large).toBeGreaterThan(0);
-      wasm._free(large);
+      const oldHeap = wasm.bytes;
+      expect(reader.getDimensions()).toEqual([5, 5]);
+      growMemory(wasm);
       const output = new Float32Array(25);
       await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });
-      expect(wasm.HEAPU8.buffer).not.toBe(oldHeap.buffer);
-      expect(wasm.HEAPU8.byteLength).toBeGreaterThan(16 * 1024 * 1024);
-      expect(output.slice(0, 25)).toEqual(expected);
+      expect(wasm.bytes.buffer).not.toBe(oldHeap.buffer);
+      expect(wasm.bytes.byteLength).toBeGreaterThan(16 * 1024 * 1024);
+      expect(output).toEqual(expected);
       expect(reader.getDimensions()).toEqual([5, 5]);
       expect(reader.getName()).toBe("data");
       expect(await reader.read({ type: OmDataType.FloatArray, ranges })).toEqual(expected);
@@ -70,13 +87,12 @@ describe("WASM memory", () => {
   async function trackedReader(file = fixture) {
     const backend = new FileBackendNode(file);
     const tracked = trackAllocations(wasm);
-    const reader = new OmFileReader(backend, tracked.wasm);
+    const reader = await OmFileReader.create(backend);
     onTestFinished(async () => {
       reader.dispose();
       await backend.close();
       expect(tracked.live.size).toBe(0);
     });
-    await reader.initialize();
     return { reader, backend, tracked };
   }
 
@@ -96,14 +112,179 @@ describe("WASM memory", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("allocates the same WASM memory for exact and oversized destinations", async () => {
-    const { reader, tracked } = await trackedReader();
-    const allocated = async (length: number) => {
-      const before = tracked.bytes();
-      await reader.readInto({ ...selection, output: new Float32Array(length) });
-      return tracked.bytes() - before;
-    };
-    expect(await allocated(25)).toBe(await allocated(100));
+  it("shares bounds on a cold miss and traverses a warmed selection only once", async () => {
+    const source = new FileBackendNode(fixture);
+    const cache = new LruBlockCache(16);
+    const backend = BlockCacheBackend.withBigIntKeys(source, cache, 0n);
+    const tracked = trackAllocations(wasm);
+    const reader = await OmFileReader.create(backend);
+    const options = { ranges, type: OmDataType.FloatArray } as const;
+    try {
+      const before = tracked.calls();
+      expect(await reader.read(options)).toEqual(expected);
+      expect(tracked.calls() - before).toBe(2); // decode and prefetch
+      const warm = tracked.calls();
+      expect(await reader.read(options)).toEqual(expected);
+      expect(tracked.calls() - warm).toBe(1); // decode
+      cache.clear();
+      await reader.readPrefetch(options);
+      const after = tracked.calls();
+      expect(await reader.read(options)).toEqual(expected);
+      expect(tracked.calls() - after).toBe(1);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("keeps a pending read independent of mutable options and disposal during prefetch", async () => {
+    const backend = BlockCacheBackend.withBigIntKeys(new FileBackendNode(fixture), new LruBlockCache(16), 0n);
+    const tracked = trackAllocations(wasm);
+    const reader = await OmFileReader.create(backend);
+    try {
+      const selection = ranges.map((range) => ({ ...range }));
+      const prefetch = vi.spyOn(backend, "collectPrefetchRanges").mockImplementationOnce(() => {
+        selection[0].end = 1;
+        reader.dispose();
+        return Promise.resolve([]);
+      });
+      expect(await reader.read({ ranges: selection, type: OmDataType.FloatArray })).toEqual(expected);
+      expect(prefetch).toHaveBeenCalled();
+      expect(tracked.live.size).toBe(0);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("restores original bounds for delayed prefetch after another read reuses the variable", async () => {
+    const cache = new LruBlockCache(16);
+    const backend = BlockCacheBackend.withBigIntKeys(new FileBackendNode(fixture), cache, 0n);
+    const tracked = trackAllocations(wasm);
+    const reader = await OmFileReader.create(backend);
+    try {
+      cache.clear(); // Force the first read to await the index before prefetch.
+      const ends: number[] = [];
+      tracked.wasm.variable_range = (handle, axis, start, end) => {
+        if (axis === 0) ends.push(end);
+        wasm.variable_range(handle, axis, start, end);
+      };
+      const selection = ranges.map((range) => ({ ...range }));
+      const type = OmDataType.FloatArray;
+      const full = reader.read({ type, ranges: selection });
+      selection[0].end = 1;
+      const row = reader.read({ type, ranges: selection, prefetch: false });
+      expect(await Promise.all([full, row])).toEqual([expected, expected.slice(0, 5)]);
+      expect(ends).toEqual([5, 1, 5]);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("preserves planning errors without treating them as handles", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = await OmFileReader.create(backend);
+    try {
+      const set = tracked.wasm.variable_range.bind(tracked.wasm);
+      tracked.wasm.variable_range = (handle, axis, start, end) => set(handle, axis, start, end + 1);
+      await expect(reader.read({ type: OmDataType.FloatArray, ranges })).rejects.toThrow("error code 9");
+      expect(tracked.live.size).toBe(1);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("only allocates and writes the selected prefix of an oversized view", async () => {
+    const backend = new FileBackendNode(fixture);
+    const reader = await OmFileReader.create(backend);
+    try {
+      const heap = wasm.bytes;
+      const storage = new Float32Array(heap.byteLength / 4 + 2).fill(-1);
+      const output = storage.subarray(1, -1);
+      await reader.readInto({ type: OmDataType.FloatArray, ranges, output, prefetch: false });
+      expect(wasm.bytes.buffer).toBe(heap.buffer);
+      expect(storage[0]).toBe(-1);
+      expect(output.slice(0, 25)).toEqual(expected);
+      expect(storage.subarray(26).every((v) => v === -1)).toBe(true);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("keeps concurrent traversals independent on the same reader", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = await OmFileReader.create(backend);
+    try {
+      const rows = (start: number, end: number) =>
+        reader.read({
+          type: OmDataType.FloatArray,
+          ranges: [{ start, end }, ranges[1]],
+          ioSizeMax: BigInt(1),
+          ioSizeMerge: BigInt(0),
+          prefetch: false,
+        });
+      expect(await Promise.all([rows(0, 2), rows(2, 5)])).toEqual([expected.slice(0, 10), expected.slice(10)]);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
+  });
+
+  it("owns the plan across reader disposal and memory growth during I/O", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = await OmFileReader.create(backend);
+    try {
+      const original = backend.getBytes.bind(backend);
+      backend.getBytes = (offset, size) => {
+        backend.getBytes = original;
+        reader.dispose();
+        const heap = wasm.bytes;
+        growMemory(wasm);
+        expect(wasm.bytes.buffer).not.toBe(heap.buffer);
+        return original(offset, size);
+      };
+      expect(await reader.read({ type: OmDataType.FloatArray, ranges, prefetch: false })).toEqual(expected);
+      expect(tracked.live.size).toBe(0);
+      expect(() => reader.getDimensions()).toThrow("Reader not initialized");
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+  });
+
+  it("closes the operation on interrupted input and leaves the destination intact", async () => {
+    const backend = new FileBackendNode(fixture);
+    const tracked = trackAllocations(wasm);
+    const reader = await OmFileReader.create(backend);
+    try {
+      const output = new Float32Array(25).fill(-1);
+      const read = { type: OmDataType.FloatArray, ranges, output, prefetch: false } as const;
+      const original = backend.getBytes.bind(backend);
+      const controller = new AbortController();
+      backend.getBytes = async (offset, size) => {
+        controller.abort();
+        return original(offset, size);
+      };
+      await expect(reader.readInto({ ...read, signal: controller.signal })).rejects.toThrow(/aborted/i);
+      expect(output.every((v) => v === -1)).toBe(true);
+      expect(tracked.live.size).toBe(1);
+      backend.getBytes = original;
+      await reader.readInto(read);
+      expect(output).toEqual(expected);
+    } finally {
+      reader.dispose();
+      await backend.close();
+    }
+    expect(tracked.live.size).toBe(0);
   });
 
   it.each(["initialize", "dispose"] as const)("lets pending reads finish across %s", async (action) => {
@@ -190,27 +371,29 @@ describe("WASM memory", () => {
 
   for (const operation of operations) {
     for (const throws of [false, true]) {
-      it(`cleans up ${operation.name} when malloc ${throws ? "throws" : "returns zero"}`, async () => {
+      it(`cleans up ${operation.name} when allocation ${throws ? "throws" : "returns zero"}`, async () => {
         const run = async (failAt = Infinity) => {
           const tracked = trackAllocations(wasm, failAt, throws);
           const backend = new FileBackendNode(operation.file);
-          const reader = new OmFileReader(backend, tracked.wasm);
+          let reader: OmFileReader | undefined;
           const execute = async () => {
-            await reader.initialize();
+            reader = await OmFileReader.create(backend);
             await operation.run(reader);
           };
           try {
             if (failAt === Infinity) await execute();
             else await expect(execute()).rejects.toThrow(throws ? "Injected allocation failure" : "Failed to allocate");
           } finally {
-            reader.dispose();
+            reader?.dispose();
             await backend.close();
             expect(tracked.live.size).toBe(0);
           }
           return tracked.calls();
         };
         const count = await run();
-        expect(count).toBeGreaterThan(10);
+        // Variable creation, trailer and record buffers, selection setup, read handle.
+        if (operation.name === "decoding") expect(count).toBe(5);
+        else expect(count).toBeGreaterThan(10);
         for (let failAt = 1; failAt <= count; failAt++) await run(failAt);
         // Failures must leave the shared WASM module usable.
         await run();

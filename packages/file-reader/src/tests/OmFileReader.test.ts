@@ -1,5 +1,4 @@
-import { vi, describe, beforeAll, afterEach, it, expect, beforeEach } from "vitest";
-import { initWasm, WasmModule } from "../lib/wasm";
+import { vi, describe, afterEach, it, expect, beforeEach } from "vitest";
 import { OmFileReader } from "../lib/OmFileReader";
 import path from "path";
 import { runInNewContext } from "node:vm";
@@ -10,33 +9,26 @@ import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
 import { LruBlockCache } from "../lib/BlockCache";
 import { OmFileReaderBackend } from "../lib/backends/OmFileReaderBackend";
 
-describe("OmFileReader", () => {
-  let reader: OmFileReader;
-  let wasm: WasmModule;
-  let backend: OmFileReaderBackend;
+it.each([FileBackend, FileBackendNode])("borrows a range within a supplied byte view (%#)", (Backend) => {
+  const bytes = Uint8Array.of(0, 1, 2, 3, 4);
+  const file = new Backend(bytes.subarray(1, 4));
+  const range = file.getCachedBytes(1, 2);
+  expect(range).toEqual(Uint8Array.of(2, 3));
+  expect(range?.buffer).toBe(bytes.buffer);
+});
 
-  // Initialize WASM and load test file before all tests
-  beforeAll(async () => {
-    wasm = await initWasm();
-  });
+describe("Cached reads", () => {
+  let reader: OmFileReader;
+  let backend: OmFileReaderBackend;
 
   beforeEach(() => {
     const testFilePath = path.join(__dirname, "../../test-data/read_test.om");
     backend = new FileBackendNode(testFilePath);
-    reader = new OmFileReader(backend, wasm);
   });
 
   afterEach(async () => {
     reader.dispose();
     await backend.close();
-  });
-
-  it.each([FileBackend, FileBackendNode])("borrows a range within a supplied byte view (%#)", (Backend) => {
-    const bytes = Uint8Array.of(0, 1, 2, 3, 4);
-    const file = new Backend(bytes.subarray(1, 4));
-    const range = file.getCachedBytes(1, 2);
-    expect(range).toEqual(Uint8Array.of(2, 3));
-    expect(range?.buffer).toBe(bytes.buffer);
   });
 
   it("reads a resident index and payload without asynchronous requests", async () => {
@@ -57,23 +49,28 @@ describe("OmFileReader", () => {
     await expect(reader.read(options)).rejects.toThrow(/incomplete file range/);
   });
 
-  it("allows immediate cancellation before a resident read writes the output", async () => {
-    reader = await OmFileReader.create(BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n));
-    const controller = new AbortController();
-    const output = Float32Array.of(-1);
-    const read = reader.readInto({
-      type: OmDataType.FloatArray,
-      ranges: [
-        { start: 0, end: 1 },
-        { start: 0, end: 1 },
-      ],
-      output,
-      signal: controller.signal,
-    });
-    controller.abort();
-    await expect(read).rejects.toBe(controller.signal.reason);
-    expect(output[0]).toBe(-1);
-  });
+  it.each(["immediate", "queued"])(
+    "allows %s cancellation before a resident read writes the output",
+    async (timing) => {
+      reader = await OmFileReader.create(BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n));
+      const controller = new AbortController();
+      const output = Float32Array.of(-1);
+      const read = reader.readInto({
+        type: OmDataType.FloatArray,
+        ranges: [
+          { start: 0, end: 1 },
+          { start: 0, end: 1 },
+        ],
+        output,
+        signal: controller.signal,
+      });
+      const reason = new Error("cancelled");
+      if (timing === "immediate") controller.abort(reason);
+      else queueMicrotask(() => controller.abort(reason));
+      await expect(read).rejects.toBe(reason);
+      expect(output[0]).toBe(-1);
+    }
+  );
 
   it("prefetches cold payloads once and skips the extra traversal on warm reads", async () => {
     const cache = new LruBlockCache(16);
@@ -161,14 +158,41 @@ describe("OmFileReader", () => {
       }
     }
   });
+});
 
-  it("should successfully initialize a reader", async () => {
-    await expect(reader.initialize()).resolves.not.toThrow();
+describe("OmFileReader", () => {
+  let reader: OmFileReader;
+  let backend: OmFileReaderBackend;
+
+  beforeEach(async () => {
+    backend = new FileBackendNode(path.join(__dirname, "../../test-data/read_test.om"));
+    reader = await OmFileReader.create(backend);
+  });
+
+  afterEach(async () => {
+    reader.dispose();
+    await backend.close();
   });
 
   it("rejects truncated child metadata", async () => {
-    await reader.initialize();
     await expect(reader.initChildFromOffsetSize({ offset: 0, size: 1 })).rejects.toThrow(/metadata/);
+  });
+
+  it("rejects incomplete backend reads", async () => {
+    vi.spyOn(backend, "getBytes").mockResolvedValueOnce(new Uint8Array(0));
+    await expect(
+      reader.read({
+        type: OmDataType.FloatArray,
+        ranges: [
+          { start: 0, end: 1 },
+          { start: 0, end: 1 },
+        ],
+      })
+    ).rejects.toThrow(/incomplete file range/);
+  });
+
+  it("should successfully initialize a reader", async () => {
+    await expect(reader.initialize()).resolves.not.toThrow();
   });
 
   it("rejects invalid metadata and preserves the previous variable on a failed reload", async () => {
@@ -176,55 +200,48 @@ describe("OmFileReader", () => {
     backend.count = () => Promise.resolve(10);
     await expect(reader.initialize()).rejects.toThrow();
     backend.count = count;
-    await reader.initialize();
     backend.getBytes = (_offset, size) => Promise.resolve(new Uint8Array(size));
     await expect(reader.initialize()).rejects.toThrow();
     expect(reader.getName()).toBe("data");
   });
 
-  // Test getting name - this exercises the string handling
-  it("should get the variable name if available", async () => {
-    await reader.initialize();
-    const name = reader.getName();
-    console.log("Variable name:", name);
-    // The name could be null if not set in file, so we just verify the API
-    expect(typeof name === "string").toBe(true);
+  it("reads legacy metadata without a V3 trailer", async () => {
+    const bytes = new Uint8Array(40);
+    bytes.set([0x4f, 0x4d, 2, CompressionType.FpxXor2d]);
+    const view = new DataView(bytes.buffer);
+    view.setFloat32(4, 2.5, true);
+    [7n, 9n, 3n, 4n].forEach((n, i) => view.setBigUint64(8 + i * 8, n, true));
+    const legacy = await OmFileReader.create(new FileBackendNode(bytes));
+    try {
+      expect(legacy.getName()).toBeNull();
+      expect(legacy.dataType()).toBe(OmDataType.FloatArray);
+      expect(legacy.compression()).toBe(CompressionType.FpxXor2d);
+      expect(legacy.getDimensions()).toEqual([7, 9]);
+      expect(legacy.getChunkDimensions()).toEqual([3, 4]);
+      expect(legacy.scaleFactor()).toBe(2.5);
+      expect(legacy.addOffset()).toBe(0);
+      expect(legacy.numberOfChildren()).toBe(0);
+    } finally {
+      legacy.dispose();
+    }
   });
 
-  // Test getting dimensions
-  it("should correctly report dimensions", async () => {
-    await reader.initialize();
-    const dimensions = reader.getDimensions();
-
-    expect(dimensions).toStrictEqual([5, 5]);
+  it("keeps dimensions intact across name and chunk lookups", () => {
+    expect(reader.getDimensions()).toEqual([5, 5]);
+    expect(reader.getName()).toBe("data");
+    expect(reader.getChunkDimensions()).toEqual([2, 2]);
+    expect(reader.getDimensions()).toEqual([5, 5]);
   });
 
-  // Test getting name does not interfere with other metadata
-  it("should correctly report dimensions after call to getName", async () => {
-    await reader.initialize();
-    const dimensions = reader.getDimensions();
-    const name = reader.getName();
-    expect(name).toBe("data");
-    const dimensions2 = reader.getDimensions();
-
-    expect(dimensions).toStrictEqual([5, 5]);
-    expect(dimensions2).toStrictEqual([5, 5]);
-  });
-
-  // Test getting chunk dimensions
-  it("should correctly report chunk dimensions", async () => {
-    await reader.initialize();
-    const chunks = reader.getChunkDimensions();
-
-    expect(chunks).toStrictEqual([2, 2]);
-    // Chunk dimensions array length should match file dimensions
-    const dims = reader.getDimensions();
-    expect(chunks.length).toBe(dims.length);
+  it("isolates cached dimensions from callers and clears them on disposal", () => {
+    reader.getDimensions()[0] = 1;
+    expect(reader.getDimensions()).toEqual([5, 5]);
+    reader.dispose();
+    expect(() => reader.getDimensions()).toThrow("Reader not initialized");
   });
 
   // Test data type and compression
-  it("should report data type and compression correctly", async () => {
-    await reader.initialize();
+  it("should report data type and compression correctly", () => {
     const dataType = reader.dataType();
     const compression = reader.compression();
 
@@ -233,8 +250,7 @@ describe("OmFileReader", () => {
   });
 
   // Test scale factor and add offset
-  it("should report scale factor and add offset", async () => {
-    await reader.initialize();
+  it("should report scale factor and add offset", () => {
     const scaleFactor = reader.scaleFactor();
     const addOffset = reader.addOffset();
 
@@ -243,8 +259,7 @@ describe("OmFileReader", () => {
   });
 
   // Test number of children
-  it("should report the correct number of children", async () => {
-    await reader.initialize();
+  it("should report the correct number of children", () => {
     const numChildren = reader.numberOfChildren();
     // Test file does not have children
     expect(numChildren).toBe(0);
@@ -259,19 +274,16 @@ describe("OmFileReader", () => {
   };
 
   it("reads the selected values into a new typed array", async () => {
-    await reader.initialize();
     expect(await reader.read(selection)).toStrictEqual(new Float32Array([0, 1, 5, 6]));
   });
 
   it("writes only the selected values into an oversized view", async () => {
-    await reader.initialize();
     const storage = new Float32Array(8).fill(-1);
     await reader.readInto({ ...selection, output: storage.subarray(1, 7) });
     expect(Array.from(storage)).toEqual([-1, 0, 1, 5, 6, -1, -1, -1]);
   });
 
   it("checks the output array kind across realms", async () => {
-    await reader.initialize();
     const wrong = new Int32Array(4) as unknown as Float32Array;
     await expect(reader.readInto({ ...selection, output: wrong })).rejects.toThrow(TypeError);
     const output = runInNewContext("new Float32Array(4)") as Float32Array;
@@ -280,8 +292,6 @@ describe("OmFileReader", () => {
   });
 
   it("should fail with invalid dimensions", async () => {
-    await reader.initialize();
-
     const output = new Float32Array(125);
     const dimReadRange: Range[] = [
       { start: 0, end: 5 },
@@ -293,7 +303,6 @@ describe("OmFileReader", () => {
   });
 
   it("rejects empty, fractional, non-finite and out-of-bounds ranges", async () => {
-    await reader.initialize();
     for (const end of [0, 0.5, NaN, Infinity, 6]) {
       const ranges = [
         { start: 0, end },
@@ -304,7 +313,6 @@ describe("OmFileReader", () => {
   });
 
   it("should properly clean up resources", async () => {
-    await reader.initialize();
     reader.dispose();
 
     // Attempting to use the reader after disposal should throw
@@ -321,18 +329,12 @@ describe("OmFileReader", () => {
 
 describe("OmFileReader hierarchical file navigation", () => {
   let reader: OmFileReader;
-  let wasm: WasmModule;
   let backend: OmFileReaderBackend;
-
-  beforeAll(async () => {
-    wasm = await initWasm();
-  });
 
   beforeEach(async () => {
     const testFilePath = path.join(__dirname, "../../test-data/hierarchical.om");
     backend = new FileBackendNode(testFilePath);
-    reader = new OmFileReader(backend, wasm);
-    await reader.initialize();
+    reader = await OmFileReader.create(backend);
   });
 
   afterEach(async () => {
