@@ -2,6 +2,8 @@ import { BlockCache, BlockFetch, type BlockLookups, DEFAULT_BLOCK_SIZE } from ".
 import { InflightFetches } from "./InflightFetches";
 import { createLimiter, type TaskLimiter, throwIfAborted, validatePositiveInteger } from "./utils";
 
+const CACHE_PREFIX = "https://omfiles.local/cache/";
+
 /** Summary statistics for the cache */
 export interface CacheStats {
   /** Total entries in persistent cache */
@@ -69,8 +71,8 @@ export class BrowserBlockCache implements BlockCache<string> {
   /** Fraction of cache to clear during eviction */
   private readonly evictionFraction: number;
 
-  /** Lock to prevent concurrent evictions */
-  private evictionInProgress: Promise<void> | null = null;
+  private checkingSize = false;
+  private bytesWrittenDuringCheck = 0;
 
   /** Cached reference to the opened Cache object */
   private cachePromise: Promise<Cache> | null = null;
@@ -124,7 +126,7 @@ export class BrowserBlockCache implements BlockCache<string> {
   private resolveUrl(key: string): string {
     const encodedKey = encodeURIComponent(key);
     // A block index refers to different bytes for each block size.
-    return `https://omfiles.local/cache/${this._blockSize}/${encodedKey}`;
+    return `${CACHE_PREFIX}${this._blockSize}/${encodedKey}`;
   }
 
   /** Opens the cache once and reuses the reference */
@@ -135,86 +137,59 @@ export class BrowserBlockCache implements BlockCache<string> {
     return this.cachePromise;
   }
 
-  /**
-   * Scans the Cache API to get current total size and entry list.
-   */
-  private async scanCache(): Promise<{ totalBytes: number; entries: CacheEntryInfo[] }> {
-    const cache = await this.getCache();
-    if (!cache) {
-      return { totalBytes: 0, entries: [] };
-    }
-
-    const keys = await cache.keys();
+  private async scanCache(cache: Cache, cleanup = false) {
     const entries: CacheEntryInfo[] = [];
     let totalBytes = 0;
-
-    for (const request of keys) {
-      const response = await cache.match(request);
-      if (response) {
-        const size = parseInt(response.headers.get("Content-Length") ?? "0", 10);
-        const createdAtStr = response.headers.get("X-Om-Created-At");
-        const createdAt = createdAtStr ? parseInt(createdAtStr, 10) : undefined;
-
-        entries.push({
-          url: request.url,
-          size,
-          createdAt,
-        });
-        totalBytes += size;
+    for (const { url, headers } of await cache.keys()) {
+      if (!url.startsWith(CACHE_PREFIX)) continue;
+      const length = headers.get("X-Om-Block-Size");
+      if (length === null) {
+        // Older OM blocks have no request metadata and use incompatible keys.
+        if (cleanup) await cache.delete(url);
+        continue;
       }
+      const size = Number(length);
+      totalBytes += size;
+      entries.push({ url, size, createdAt: Number(headers.get("X-Om-Created-At")) });
     }
-
     return { totalBytes, entries };
   }
 
-  /**
-   * Evicts oldest entries until we're under the size limit.
-   * Uses createdAt timestamp from headers for ordering.
-   */
-  private async evictIfNeeded(): Promise<void> {
-    const cache = await this.getCache();
-    if (!cache) return;
-
-    // Prevent concurrent evictions
-    if (this.evictionInProgress) {
-      await this.evictionInProgress;
+  private async evictIfNeeded(cache: Cache, written: number): Promise<void> {
+    if (this.checkingSize) {
+      this.bytesWrittenDuringCheck += written;
       return;
     }
-
-    this.evictionInProgress = (async () => {
-      const { totalBytes, entries } = await this.scanCache();
-
-      if (totalBytes <= this.maxBytes) return;
-
-      const targetBytes = this.maxBytes * (1 - this.evictionFraction);
-      let currentBytes = totalBytes;
-
-      // Sort by createdAt (oldest first), entries without timestamp go first
-      entries.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
-
-      for (const entry of entries) {
-        if (currentBytes <= targetBytes) break;
-
-        await cache.delete(entry.url).catch((err) => {
-          console.error(`Could not delete from cache: ${err}`);
-        });
-        currentBytes -= entry.size;
-
-        // Also remove from memory cache
-        this.memCache.delete(entry.url);
-        const timer = this.evictionTimers.get(entry.url);
-        if (timer) {
-          clearTimeout(timer);
-          this.evictionTimers.delete(entry.url);
-        }
-      }
-    })();
-
+    this.checkingSize = true;
     try {
-      await this.evictionInProgress;
+      // A write can finish after keys() took its snapshot. Only recheck if those
+      // writes could push the cache over its budget.
+      let currentBytes: number;
+      do {
+        this.bytesWrittenDuringCheck = 0;
+        currentBytes = await this.trimCache(cache);
+      } while (this.bytesWrittenDuringCheck > 0 && currentBytes + this.bytesWrittenDuringCheck > this.maxBytes);
     } finally {
-      this.evictionInProgress = null;
+      this.checkingSize = false;
     }
+  }
+
+  private async trimCache(cache: Cache): Promise<number> {
+    const { totalBytes, entries } = await this.scanCache(cache, true);
+    if (totalBytes <= this.maxBytes) return totalBytes;
+
+    let currentBytes = totalBytes;
+    const target = this.maxBytes * (1 - this.evictionFraction);
+    entries.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+    for (const entry of entries) {
+      if (currentBytes <= target) break;
+      await cache.delete(entry.url);
+      currentBytes -= entry.size;
+      this.memCache.delete(entry.url);
+      clearTimeout(this.evictionTimers.get(entry.url));
+      this.evictionTimers.delete(entry.url);
+    }
+    return currentBytes;
   }
 
   /**
@@ -278,20 +253,18 @@ export class BrowserBlockCache implements BlockCache<string> {
         this.setMemCache(url, data);
         // Store in browser Cache API with metadata in headers
         if (cache) {
-          const createdAt = Date.now().toString();
           const request = new Request(url, {
-            headers: { "X-Om-Block-Size": String(data.byteLength), "X-Om-Created-At": createdAt },
+            headers: { "X-Om-Block-Size": String(data.byteLength), "X-Om-Created-At": Date.now().toString() },
           });
-          const buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-
-          const response = new Response(buffer, {
-            status: 200,
-            statusText: "OK",
+          const body =
+            data.buffer instanceof ArrayBuffer && data.byteLength === data.buffer.byteLength
+              ? data.buffer
+              : new Uint8Array(data);
+          const response = new Response(body, {
             headers: {
               "Content-Type": "application/octet-stream",
               "Content-Length": data.length.toString(),
               "X-Om-Block-Key": key.toString(),
-              "X-Om-Created-At": createdAt,
             },
           });
           if (fileSize !== undefined) {
@@ -299,7 +272,7 @@ export class BrowserBlockCache implements BlockCache<string> {
           }
           cache
             .put(request, response)
-            .then(() => this.evictIfNeeded())
+            .then(() => this.evictIfNeeded(cache, data.byteLength))
             .catch((err) => {
               console.error(`Could not write to cache: ${err}`);
             });
@@ -326,7 +299,8 @@ export class BrowserBlockCache implements BlockCache<string> {
    * Gets current cache statistics by scanning the Cache API.
    */
   async getStats(): Promise<CacheStats> {
-    const { totalBytes, entries } = await this.scanCache();
+    const cache = await this.getCache();
+    const { totalBytes, entries } = cache ? await this.scanCache(cache) : { totalBytes: 0, entries: [] };
 
     let memoryBytes = 0;
     for (const data of this.memCache.values()) {

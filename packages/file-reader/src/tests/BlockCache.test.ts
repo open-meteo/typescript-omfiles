@@ -195,6 +195,61 @@ describe("BrowserBlockCache", () => {
     ]);
   });
 
+  it("accounts for short blocks without opening responses for stats or eviction", async () => {
+    const store = await caches.open("om-file-cache");
+    const match = vi.spyOn(store, "match");
+    cache = new BrowserBlockCache({ blockSize: 16, maxBytes: 35, evictionFraction: 0 });
+    const reader = BlockCacheBackend.withStringKeys(new FileBackend(new Uint8Array(35)), cache, "file");
+    await reader.getBytes(0, 35);
+    await flush();
+    expect(await cache.getStats()).toMatchObject({ persistentEntries: 3, persistentBytes: 35 });
+    expect(match.mock.calls.every(([key]) => typeof key === "string")).toBe(true);
+    match.mockClear();
+    await cache.get("new", () => Promise.resolve(new Uint8Array(16)));
+    await flush();
+    const stats = await cache.getStats();
+    expect(stats.persistentBytes).toBeLessThanOrEqual(35);
+    expect(cache.has("new")).toBe(true);
+    expect(match).toHaveBeenCalledTimes(1);
+  });
+
+  it("removes obsolete OM blocks on write and leaves unrelated cache entries alone", async () => {
+    const store = await caches.open("om-file-cache");
+    const old = "https://omfiles.local/cache/old";
+    const other = "https://example.org/cache/other";
+    await store.put(old, new Response(bytes));
+    await store.put(other, new Response(bytes));
+    await cache.get("new", () => Promise.resolve(bytes));
+    await flush();
+    expect(await store.match(old)).toBeUndefined();
+    expect(await store.match(other)).toBeDefined();
+    expect(await cache.getStats()).toMatchObject({ persistentEntries: 1, persistentBytes: bytes.length });
+  });
+
+  it("accounts for writes that finish while an earlier snapshot is pending", async () => {
+    cache = new BrowserBlockCache({ maxBytes: 4, evictionFraction: 0 });
+    const store = await caches.open("om-file-cache");
+    const keys = store.keys.bind(store);
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(store, "keys").mockImplementationOnce(async () => {
+      const snapshot = await keys();
+      await paused;
+      return snapshot;
+    });
+    await cache.get("old", () => Promise.resolve(bytes));
+    await flush();
+    await cache.get("new", () => Promise.resolve(bytes));
+    await flush();
+    release();
+    await flush();
+    expect((await cache.getStats()).persistentBytes).toBe(3);
+    expect(cache.has("old")).toBe(false);
+    expect(cache.has("new")).toBe(true);
+  });
+
   it("skips a cancelled download waiting for a fetch slot", async () => {
     cache = new BrowserBlockCache({ maxConcurrentFetches: 1 });
     const { fetch, calls } = controlledFetch();
