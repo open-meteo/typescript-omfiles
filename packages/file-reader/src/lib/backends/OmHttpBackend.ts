@@ -166,14 +166,24 @@ export class OmHttpBackend implements OmFileReaderBackend {
   }
 
   async asCachedReader(cache: BlockCache<string> | BlockCache<bigint>): Promise<OmFileReader> {
-    await this.fetchMetadata();
+    const fileSize = await this.count();
     switch (cache.keyKind) {
       case "bigint": {
-        const cachedBackend = BlockCacheBackend.withBigIntKeys(this, cache as BlockCache<bigint>, this.cacheKeyBigInt);
+        const cachedBackend = BlockCacheBackend.withBigIntKeys(
+          this,
+          cache as BlockCache<bigint>,
+          this.cacheKeyBigInt,
+          fileSize
+        );
         return OmFileReader.create(cachedBackend);
       }
       case "string": {
-        const cachedBackend = BlockCacheBackend.withStringKeys(this, cache as BlockCache<string>, this.cacheKeyString);
+        const cachedBackend = BlockCacheBackend.withStringKeys(
+          this,
+          cache as BlockCache<string>,
+          this.cacheKeyString,
+          fileSize
+        );
         return OmFileReader.create(cachedBackend);
       }
       default: {
