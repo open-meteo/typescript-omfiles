@@ -27,7 +27,7 @@ interface EmscriptenModule {
   _om_header_type(this: void, ptr: number): number;
   _om_trailer_size(this: void): number;
   _om_trailer_read(this: void, trailerPtr: number, offsetPtr: number, sizePtr: number): boolean;
-  _om_variable_init(this: void, dataPtr: number): number;
+  _om_variable_init(this: void, dataPtr: number, size?: number): number;
   _om_variable_get_type(this: void, variable: number): number;
   _om_variable_get_compression(this: void, variable: number): number;
   _om_variable_get_scale_factor(this: void, variable: number): number;

@@ -115,4 +115,4 @@ const reader = await OmFileReader.create(backend);
 
 ## License
 
-This code depends on [TurboPFor](https://github.com/powturbo/TurboPFor-Integer-Compression) and [open-meteo](https://github.com/open-meteo/open-meteo) code; their license restrictions apply.
+GPL-2.0-only

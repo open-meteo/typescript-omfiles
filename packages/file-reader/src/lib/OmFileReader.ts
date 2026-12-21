@@ -94,8 +94,8 @@ export class OmFileReader {
       if (!root && this.wasm.om_header_type(variableDataPtr) !== this.wasm.OM_HEADER_LEGACY) {
         throw new Error("Not a valid OM file");
       }
-      const variable = this.wasm.om_variable_init(variableDataPtr);
-      if (!variable) throw new Error("Failed to initialize variable");
+      const variable = this.wasm.om_variable_init(variableDataPtr, root?.size ?? this.wasm.om_header_size());
+      if (!variable) throw new Error("Invalid or truncated variable metadata");
       if (this.variable !== null) this.dispose();
       this.variable = variable;
       this.variableDataPtr = variableDataPtr;
@@ -230,8 +230,8 @@ export class OmFileReader {
     const childDataPtr = this.copyBlock(bytes, size);
     try {
       const childReader = new OmFileReader(this.backend, this.wasm);
-      const variable = this.wasm.om_variable_init(childDataPtr);
-      if (!variable) throw new Error("Failed to initialize variable");
+      const variable = this.wasm.om_variable_init(childDataPtr, size);
+      if (!variable) throw new Error("Invalid or truncated variable metadata");
       childReader.variable = variable;
       childReader.variableDataPtr = childDataPtr;
       return childReader;

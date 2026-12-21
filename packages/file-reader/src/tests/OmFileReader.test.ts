@@ -166,6 +166,11 @@ describe("OmFileReader", () => {
     await expect(reader.initialize()).resolves.not.toThrow();
   });
 
+  it("rejects truncated child metadata", async () => {
+    await reader.initialize();
+    await expect(reader.initChildFromOffsetSize({ offset: 0, size: 1 })).rejects.toThrow(/metadata/);
+  });
+
   it("rejects invalid metadata and preserves the previous variable on a failed reload", async () => {
     const count = backend.count.bind(backend);
     backend.count = () => Promise.resolve(10);
