@@ -117,26 +117,6 @@ describe("OmFileReader", () => {
     }
   });
 
-  it("prefetches through backends that only support the original single-range method", async () => {
-    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(16), 0n);
-    const legacy: OmFileReaderBackend = {
-      count: () => cached.count(),
-      close: () => cached.close(),
-      getBytes: cached.getBytes.bind(cached),
-      collectPrefetchTasks: cached.collectPrefetchTasks.bind(cached),
-    };
-    reader = await OmFileReader.create(legacy);
-    const ranges = [
-      { start: 0, end: 5 },
-      { start: 0, end: 5 },
-    ];
-    await reader.readPrefetch({ ranges, ioSizeMax: 1n });
-    const fetch = vi.spyOn(backend, "getBytes");
-    const result = await reader.read({ ranges, type: OmDataType.FloatArray, prefetch: false });
-    expect(result).toEqual(Float32Array.from({ length: 25 }, (_, i) => i));
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
   it("should successfully initialize a reader", async () => {
     await expect(reader.initialize()).resolves.not.toThrow();
   });

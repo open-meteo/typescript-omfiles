@@ -154,27 +154,14 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     return true;
   }
 
-  /**
-   * Collects block fetch tasks for a given range without executing them.
-   * Returns an array of functions that, when called, will fetch and cache the block.
-   */
-  async collectPrefetchTasks(
-    offset: number,
-    size: number,
-    signal?: AbortSignal,
-    seen?: Set<number>
-  ): Promise<PrefetchTask[]> {
-    return this.collectPrefetchRanges([{ offset, size }], { signal }, seen);
-  }
-
   /** Plan across decoder ranges so their boundaries do not split contiguous reads. */
   async collectPrefetchRanges(
     ranges: OffsetSize[],
-    { signal, ioSizeMax = DEFAULT_IO_SIZE_MAX, prefetchConcurrency }: Partial<ReadIoOptions> = {},
-    seen = new Set<number>()
+    { signal, ioSizeMax = DEFAULT_IO_SIZE_MAX, prefetchConcurrency }: Partial<ReadIoOptions> = {}
   ) {
     throwIfAborted(signal);
     const fileSize = this.cachedCount ?? (await this.count(signal));
+    const seen = new Set<number>();
     const missing: number[] = [];
     for (const { offset, size } of ranges) {
       const { first, last } = this.blockIndices(offset, size, fileSize);

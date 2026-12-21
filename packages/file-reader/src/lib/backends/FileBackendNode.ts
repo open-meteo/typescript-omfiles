@@ -51,8 +51,6 @@ export class FileBackendNode implements OmFileReaderBackend {
     throw new Error("No file or memory buffer available");
   }
 
-  // No collectPrefetchTasks - prefetching has minor effect
-
   async close(): Promise<void> {
     if (this.fileHandle) {
       await this.fileHandle.close();

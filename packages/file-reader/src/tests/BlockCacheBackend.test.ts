@@ -47,7 +47,7 @@ describe("BlockCacheBackend – shared block fetches", () => {
   it("uses the same file-relative boundaries for reads, residency and prefetch", async () => {
     const bytes = Uint8Array.from({ length: 35 }, (_, i) => i);
     const cached = BlockCacheBackend.withBigIntKeys(new FileBackend(bytes), new LruBlockCache(16), 0n);
-    const tasks = await cached.collectPrefetchTasks(3, 16);
+    const tasks = await cached.collectPrefetchRanges([{ offset: 3, size: 16 }]);
     await Promise.all(tasks.map((task) => task()));
     expect(cached.isCached(3, 16)).toBe(true);
     expect(cached.isCached(2, 17)).toBe(false);
@@ -57,10 +57,11 @@ describe("BlockCacheBackend – shared block fetches", () => {
 
   it("schedules only missing blocks once per operation, even for overlapping ranges", async () => {
     const { backend, cached } = makeBackend();
-    const seen = new Set<number>();
-    const tasks = await cached.collectPrefetchTasks(8, 24, undefined, seen);
+    const tasks = await cached.collectPrefetchRanges([
+      { offset: 8, size: 24 },
+      { offset: 16, size: 16 },
+    ]);
     expect(tasks).toHaveLength(1);
-    expect(await cached.collectPrefetchTasks(16, 17, undefined, seen)).toHaveLength(1);
     expect(cached.isCached(8, 24)).toBe(false);
     const warm = Promise.all(tasks.map((task) => task()));
     await flushMicrotasks();
@@ -69,7 +70,7 @@ describe("BlockCacheBackend – shared block fetches", () => {
     await warm;
     expect(cached.isCached(8, 24)).toBe(true);
     expect(cached.isCached(8, 25)).toBe(false);
-    expect(await cached.collectPrefetchTasks(8, 25)).toHaveLength(1);
+    expect(await cached.collectPrefetchRanges([{ offset: 8, size: 25 }])).toHaveLength(1);
   });
 
   it("keeps requested blocks resident when prefetch fills the cache", async () => {
@@ -77,20 +78,19 @@ describe("BlockCacheBackend – shared block fetches", () => {
     await cached.getBytes(32, 16);
     await cached.getBytes(0, 16);
 
-    const tasks = await cached.collectPrefetchTasks(16, 32);
+    const tasks = await cached.collectPrefetchRanges([{ offset: 16, size: 32 }]);
     await Promise.all(tasks.map((task) => task()));
     expect(cached.isCached(16, 32)).toBe(true);
     expect(cached.isCached(0, 16)).toBe(false);
   });
 
-  it("schedules a previously cached block if it was evicted during prefetch planning", async () => {
+  it("schedules a previously cached block after eviction", async () => {
     const cached = BlockCacheBackend.withBigIntKeys(new FileBackend(new Uint8Array(64)), new LruBlockCache(16, 2), 0n);
-    const seen = new Set<number>();
     await cached.getBytes(48, 16);
-    expect(await cached.collectPrefetchTasks(48, 16, undefined, seen)).toHaveLength(0);
+    expect(await cached.collectPrefetchRanges([{ offset: 48, size: 16 }])).toHaveLength(0);
 
     await cached.getBytes(0, 32);
-    const tasks = await cached.collectPrefetchTasks(32, 32, undefined, seen);
+    const tasks = await cached.collectPrefetchRanges([{ offset: 32, size: 32 }]);
     await Promise.all(tasks.map((task) => task()));
     expect(cached.isCached(32, 32)).toBe(true);
   });

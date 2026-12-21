@@ -165,8 +165,6 @@ export class OmHttpBackend implements OmFileReaderBackend {
     return data;
   }
 
-  // No collectPrefetchTasks here - use BlockCacheBackend wrapper for prefetching
-
   async asCachedReader(cache: BlockCache<string> | BlockCache<bigint>): Promise<OmFileReader> {
     await this.fetchMetadata();
     switch (cache.keyKind) {

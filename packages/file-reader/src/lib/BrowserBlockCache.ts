@@ -275,6 +275,10 @@ export class BrowserBlockCache implements BlockCache<string> {
         this.setMemCache(url, data);
         // Store in browser Cache API with metadata in headers
         if (cache) {
+          const createdAt = Date.now().toString();
+          const request = new Request(url, {
+            headers: { "X-Om-Block-Size": String(data.byteLength), "X-Om-Created-At": createdAt },
+          });
           const buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
 
           const response = new Response(buffer, {
@@ -284,14 +288,14 @@ export class BrowserBlockCache implements BlockCache<string> {
               "Content-Type": "application/octet-stream",
               "Content-Length": data.length.toString(),
               "X-Om-Block-Key": key.toString(),
-              "X-Om-Created-At": Date.now().toString(),
+              "X-Om-Created-At": createdAt,
             },
           });
           if (fileSize !== undefined) {
             response.headers.append("X-Om-File-Size", fileSize.toString());
           }
           cache
-            .put(url, response)
+            .put(request, response)
             .then(() => this.evictIfNeeded())
             .catch((err) => {
               console.error(`Could not write to cache: ${err}`);

@@ -1,4 +1,4 @@
-import { type OmFileReaderBackend, type ReadIoOptions, planPrefetch } from "./backends/OmFileReaderBackend";
+import type { OmFileReaderBackend, ReadIoOptions } from "./backends/OmFileReaderBackend";
 import {
   OffsetSize,
   OmDataType,
@@ -465,18 +465,14 @@ export class OmFileReader {
     output: TypedArray
   ): Promise<void> {
     await this._runWithDecoder(options, 10, (decoderPtr, io) =>
-      this.decode(decoderPtr, output, io, options.prefetch !== false && this.canPrefetch)
+      this.decode(decoderPtr, output, io, options.prefetch !== false && !!this.backend.collectPrefetchRanges)
     );
-  }
-
-  private get canPrefetch(): boolean {
-    return !!(this.backend.collectPrefetchRanges ?? this.backend.collectPrefetchTasks);
   }
 
   /** Warms the cache without decoding or allocating an output array. */
   async readPrefetch(options: OmFilePrefetchReadOptions): Promise<void> {
     this.validateSelection(options);
-    if (!this.canPrefetch) return;
+    if (!this.backend.collectPrefetchRanges) return;
     await this._runWithDecoder(options, 20, (decoderPtr, io) => this.decodePrefetch(decoderPtr, io));
   }
 
@@ -515,8 +511,8 @@ export class OmFileReader {
       if (size) ranges.push({ offset: Number(this.wasm.getValue(ptr, "i64")), size });
     });
     if (!ranges.length) return;
-    const tasks = await planPrefetch(this.backend, ranges, io);
-    if (tasks.length) await runLimited(tasks, io.prefetchConcurrency, io.signal);
+    const tasks = await this.backend.collectPrefetchRanges?.(ranges, io);
+    if (tasks?.length) await runLimited(tasks, io.prefetchConcurrency, io.signal);
   }
 
   private async decode(
