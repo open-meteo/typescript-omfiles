@@ -493,7 +493,7 @@ export class OmFileReader {
     const { ranges, prefetchConcurrency = 20, ioSizeMax = BigInt(65536), ioSizeMerge = BigInt(2048), signal } = options;
 
     this.validateSelection(options);
-    if (!this.backend.collectPrefetchTasks) return;
+    if (!this.backend.collectPrefetchRanges && !this.backend.collectPrefetchTasks) return;
     await this._runWithDecoder(
       ranges,
       ioSizeMax,
@@ -533,9 +533,10 @@ export class OmFileReader {
   }
 
   private async decodePrefetch(decoderPtr: number, concurrency = 10, signal?: AbortSignal): Promise<void> {
-    if (!this.backend.collectPrefetchTasks) return;
+    if (!this.backend.collectPrefetchRanges && !this.backend.collectPrefetchTasks) return;
 
-    const allTasks: (() => Promise<void>)[] = [];
+    const ranges: OffsetSize[] = [];
+    const individualTasks: (() => Promise<void>)[] = [];
     const seen = new Set<number>();
 
     await this._iterateDataBlocks(
@@ -545,12 +546,20 @@ export class OmFileReader {
         const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
 
         if (dataCount === 0) return;
+        if (this.backend.collectPrefetchRanges) {
+          ranges.push({ offset: dataOffset, size: dataCount });
+          return;
+        }
         const tasks = await this.backend.collectPrefetchTasks!(dataOffset, dataCount, signal, seen);
-        for (const task of tasks) allTasks.push(task);
+        for (const task of tasks) individualTasks.push(task);
       },
       signal
     );
 
+    const allTasks =
+      ranges.length && this.backend.collectPrefetchRanges
+        ? await this.backend.collectPrefetchRanges(ranges, signal)
+        : individualTasks;
     if (allTasks.length > 0) {
       await runLimited(allTasks, concurrency, signal);
     }
@@ -583,7 +592,7 @@ export class OmFileReader {
           if (
             dataCount > 0 &&
             prefetchConcurrency !== undefined &&
-            this.backend.collectPrefetchTasks &&
+            (this.backend.collectPrefetchRanges ?? this.backend.collectPrefetchTasks) &&
             !this.backend.isCached?.(dataOffset, dataCount)
           ) {
             await this.decodePrefetch(decoderPtr, prefetchConcurrency, signal);

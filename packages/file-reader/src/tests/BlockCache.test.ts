@@ -1,3 +1,5 @@
+import { BlockCacheBackend } from "../lib/backends/BlockCacheBackend";
+import { FileBackend } from "../lib/backends/FileBackend";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LruBlockCache } from "../lib/BlockCache";
 import { BrowserBlockCache } from "../lib/BrowserBlockCache";
@@ -72,6 +74,29 @@ describe("BrowserBlockCache", () => {
     await expect(cache.get("0", fetch, undefined, controller.signal)).rejects.toBe(reason);
     expect(fetch).toHaveBeenCalledTimes(1);
     await expect(cache.get("0", fetch)).resolves.toEqual(bytes);
+  });
+
+  it("merges misses on either side of a persistent hit under one fetch slot", async () => {
+    const data = Uint8Array.from({ length: 80 }, (_, i) => i);
+    const backend = new FileBackend(data);
+    const fetch = vi.spyOn(backend, "getBytes");
+    const options = { blockSize: 16, maxConcurrentFetches: 1 };
+    const first = new BrowserBlockCache(options);
+    await BlockCacheBackend.withStringKeys(backend, first, "file").getBytes(32, 16);
+    fetch.mockClear();
+    cache = new BrowserBlockCache(options);
+    const reader = BlockCacheBackend.withStringKeys(backend, cache, "file");
+    expect(await reader.getBytes(0, 80)).toEqual(data);
+    expect(fetch.mock.calls.map(([offset, size]) => [offset, size])).toEqual([
+      [0, 32],
+      [48, 32],
+    ]);
+    fetch.mockClear();
+    const smaller = new BrowserBlockCache({ blockSize: 8 });
+    expect(await BlockCacheBackend.withStringKeys(backend, smaller, "file").getBytes(72, 8)).toEqual(data.slice(72));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await first.clear();
+    await smaller.clear();
   });
 
   it("skips a cancelled download waiting for a fetch slot", async () => {

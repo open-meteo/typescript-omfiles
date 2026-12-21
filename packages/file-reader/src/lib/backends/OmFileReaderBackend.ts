@@ -1,4 +1,4 @@
-// OmFileReaderBackend.ts
+import type { OffsetSize } from "../types";
 export interface OmFileReaderBackend {
   /**
    * Get bytes from the backend at the specified offset and size
@@ -26,6 +26,9 @@ export interface OmFileReaderBackend {
     signal?: AbortSignal,
     seen?: Set<number>
   ): Promise<(() => Promise<void>)[]>;
+
+  /** Optionally plan all ranges together to merge adjacent cache misses. */
+  collectPrefetchRanges?(ranges: OffsetSize[], signal?: AbortSignal): Promise<(() => Promise<void>)[]>;
 
   /**
    * Get the total size of the file in bytes

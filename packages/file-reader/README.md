@@ -58,10 +58,10 @@ fileInput.addEventListener("change", async (event) => {
 ```typescript
 import { OmHttpBackend, BrowserBlockCache, OmDataType } from "@openmeteo/file-reader";
 
-// Create a BrowserBlockCache (defaults: 64KB blocks, 1GB persistent cache)
+// Create a BrowserBlockCache (defaults: 32 KiB blocks, 1GB persistent cache)
 const cache = new BrowserBlockCache({
   cacheName: "my-om-cache",
-  blockSize: 64 * 1024,
+  blockSize: 32 * 1024,
   memCacheTtlMs: 2_000, // keep blocks in memory for 2s
   maxBytes: 200 * 1024 * 1024, // 200MB persistent limit
   evictionFraction: 0.15,
@@ -80,6 +80,17 @@ const ranges = dims.map((dim) => ({ start: 0, end: dim }));
 const arr = await reader.read({ type: OmDataType.FloatArray, ranges });
 console.log(arr);
 ```
+
+The reader groups adjacent missing blocks into range requests of up to 1 MiB
+and caches each block separately. Cached blocks and gaps separate requests.
+The default block size is 32 KiB for both caches. The in-memory LRU holds
+512 blocks by default (16 MiB).
+
+For small spatial views, try `new LruBlockCache(16 * 1024, 1024)` or
+`new BrowserBlockCache({ blockSize: 16 * 1024 })`. Smaller blocks can reduce
+unused bytes at the cost of more requests and persistent cache entries.
+Browser cache keys include the block size, so existing entries from earlier
+versions will be cold on upgrade.
 
 ### Node.js: Reading from a Local File
 

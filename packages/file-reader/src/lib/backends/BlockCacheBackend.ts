@@ -1,3 +1,5 @@
+import { BlockBatch, MAX_RANGE_BYTES } from "../BlockBatch";
+import type { OffsetSize } from "../types";
 import { BlockCache } from "../BlockCache";
 import { throwIfAborted } from "../utils";
 import { OmFileReaderBackend } from "./OmFileReaderBackend";
@@ -97,11 +99,11 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
    * share its index blocks, so one of them being abandoned must not fail the
    * other.
    */
-  private getBlock(block: number, fileSize: number, signal?: AbortSignal) {
+  private getBlock(block: number, fileSize: number, signal?: AbortSignal, batch?: BlockBatch) {
     const { start, end } = this.getBlockRange(block, fileSize);
     const data = this.cache.get(
       this.getBlockKey(block),
-      (fetchSignal) => this.backend.getBytes(start, end - start, fetchSignal),
+      batch?.fetch(start, end) ?? ((fetchSignal) => this.backend.getBytes(start, end - start, fetchSignal)),
       fileSize,
       signal
     );
@@ -118,10 +120,11 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
       return (await data).subarray(offset - start, offset - start + size);
     }
 
+    const batch = new BlockBatch(this.backend);
     const output = new Uint8Array(size);
     const promises: Promise<void>[] = [];
     for (let block = first; block <= last; block++) {
-      const { start, end, data } = this.getBlock(block, fileSize, signal);
+      const { start, end, data } = this.getBlock(block, fileSize, signal, batch);
       promises.push(
         data.then((bytes) => {
           const from = Math.max(start, offset);
@@ -155,23 +158,37 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     signal?: AbortSignal,
     seen?: Set<number>
   ): Promise<(() => Promise<void>)[]> {
+    return this.collectPrefetchRanges([{ offset, size }], signal, seen);
+  }
+
+  /** Plan across decoder ranges so their boundaries do not split contiguous reads. */
+  async collectPrefetchRanges(ranges: OffsetSize[], signal?: AbortSignal, seen = new Set<number>()) {
     throwIfAborted(signal);
     const fileSize = this.cachedCount ?? (await this.count(signal));
-    const { first, last } = this.blockIndices(offset, size, fileSize);
-    const tasks: (() => Promise<void>)[] = [];
+    const missing: number[] = [];
+    for (const { offset, size } of ranges) {
+      const { first, last } = this.blockIndices(offset, size, fileSize);
+      for (let block = first; block <= last; block++) {
+        if (seen.has(block) || this.cache.has?.(this.getBlockKey(block), true)) continue;
+        seen.add(block);
+        missing.push(block);
+      }
+    }
 
-    for (let block = first; block <= last; block++) {
-      if (seen?.has(block)) continue;
-      const key = this.getBlockKey(block);
-      if (this.cache.has?.(key, true)) continue;
-      seen?.add(block);
-      const { start: blockStart, end: blockEnd } = this.getBlockRange(block, fileSize);
+    const tasks: (() => Promise<void>)[] = [];
+    const limit = Math.max(1, Math.floor(MAX_RANGE_BYTES / this.cache.blockSize()));
+    missing.sort((a, b) => b - a);
+    for (let i = 0; i < missing.length;) {
+      const first = i++;
+      while (i < missing.length && i - first < limit && missing[i] === missing[i - 1] - 1) i++;
+      const blocks = missing.slice(first, i);
       tasks.push(async () => {
-        await this.cache.prefetch(
-          key,
-          (fetchSignal) => this.backend.getBytes(blockStart, blockEnd - blockStart, fetchSignal),
-          fileSize,
-          signal
+        const batch = new BlockBatch(this.backend);
+        await Promise.all(
+          blocks.map((block) => {
+            const { start, end } = this.getBlockRange(block, fileSize);
+            return this.cache.prefetch(this.getBlockKey(block), batch.fetch(start, end), fileSize, signal);
+          })
         );
       });
     }

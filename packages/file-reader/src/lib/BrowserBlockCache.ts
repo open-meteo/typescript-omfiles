@@ -1,4 +1,4 @@
-import { BlockCache, BlockFetch } from "./BlockCache";
+import { BlockCache, BlockFetch, DEFAULT_BLOCK_SIZE } from "./BlockCache";
 import { InflightFetches } from "./InflightFetches";
 import { throwIfAborted } from "./utils";
 
@@ -86,7 +86,7 @@ export class BrowserBlockCache implements BlockCache<string> {
         "BrowserBlockCache is browser-only. Import it dynamically in the client (e.g. inside onMount())."
       );
     }
-    this._blockSize = options.blockSize ?? 64 * 1024;
+    this._blockSize = options.blockSize ?? DEFAULT_BLOCK_SIZE;
     this.cacheName = options.cacheName ?? "om-file-cache";
     this.memCacheTtlMs = options.memCacheTtlMs ?? 1000;
     this.maxBytes = options.maxBytes ?? 1024 * 1024 * 1024; // 1GB default
@@ -122,7 +122,8 @@ export class BrowserBlockCache implements BlockCache<string> {
    */
   private resolveUrl(key: string): string {
     const encodedKey = encodeURIComponent(key);
-    return `https://omfiles.local/cache/${encodedKey}`;
+    // A block index refers to different bytes for each block size.
+    return `https://omfiles.local/cache/${this._blockSize}/${encodedKey}`;
   }
 
   /**
@@ -294,24 +295,19 @@ export class BrowserBlockCache implements BlockCache<string> {
     return this.inflight.get(
       url,
       async (fetchSignal) => {
-        // Check browser Cache API
-        const cache = await this.getCache();
-
-        // Check browser Cache API
-        if (cache) {
-          const cached = await cache.match(url);
-
-          if (cached) {
-            const buffer = await cached.arrayBuffer();
-            const data = new Uint8Array(buffer);
-            this.setMemCache(url, data);
-            return data;
-          }
+        const cachePromise = this.getCache();
+        const lookup = cachePromise.then((cache) => cache?.match(url));
+        fetchFn.batch?.prepare(lookup, this.limitedFetch.bind(this));
+        const cached = await lookup;
+        if (cached) {
+          const data = new Uint8Array(await cached.arrayBuffer());
+          this.setMemCache(url, data);
+          return data;
         }
 
-        // Fetch from source with concurrency limiting
         throwIfAborted(fetchSignal);
-        const data = await this.limitedFetch(fetchFn, fetchSignal);
+        const data = await (fetchFn.batch ? fetchFn(fetchSignal) : this.limitedFetch(fetchFn, fetchSignal));
+        const cache = await cachePromise;
         this.setMemCache(url, data);
         // Store in browser Cache API with metadata in headers
         if (cache) {

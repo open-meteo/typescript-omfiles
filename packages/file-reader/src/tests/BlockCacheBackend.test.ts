@@ -59,12 +59,12 @@ describe("BlockCacheBackend – shared block fetches", () => {
     const { backend, cached } = makeBackend();
     const seen = new Set<number>();
     const tasks = await cached.collectPrefetchTasks(8, 24, undefined, seen);
-    expect(tasks).toHaveLength(2);
+    expect(tasks).toHaveLength(1);
     expect(await cached.collectPrefetchTasks(16, 17, undefined, seen)).toHaveLength(1);
     expect(cached.isCached(8, 24)).toBe(false);
     const warm = Promise.all(tasks.map((task) => task()));
     await flushMicrotasks();
-    expect(backend.calls).toHaveLength(2);
+    expect(backend.calls).toHaveLength(1);
     for (const call of backend.calls) call.resolve(new Uint8Array(call.size));
     await warm;
     expect(cached.isCached(8, 24)).toBe(true);
@@ -93,6 +93,82 @@ describe("BlockCacheBackend – shared block fetches", () => {
     const tasks = await cached.collectPrefetchTasks(32, 32, undefined, seen);
     await Promise.all(tasks.map((task) => task()));
     expect(cached.isCached(32, 32)).toBe(true);
+  });
+
+  it("joins adjacent decoder ranges without reading gaps or retaining the whole response", async () => {
+    const { backend, cached } = makeBackend();
+    const tasks = await cached.collectPrefetchRanges([
+      { offset: 48, size: 2 },
+      { offset: 5, size: 4 },
+      { offset: 18, size: 3 },
+    ]);
+    const warm = Promise.all(tasks.map((task) => task()));
+    await flushMicrotasks();
+    expect(backend.calls.map(({ offset, size }) => [offset, size])).toEqual([
+      [0, 32],
+      [48, 16],
+    ]);
+    for (const call of backend.calls)
+      call.resolve(Buffer.from(Array.from({ length: call.size }, (_, i) => call.offset + i)));
+    await warm;
+    expect((await cached.getBytes(17, 1)).buffer.byteLength).toBe(16);
+    expect(await cached.getBytes(14, 4)).toEqual(Uint8Array.of(14, 15, 16, 17));
+    expect(cached.isCached(32, 16)).toBe(false);
+  });
+
+  it("limits the range size and handles a short block at the start of the file", async () => {
+    const limit = 1024 * 1024;
+    const backend = new FakeBackend(limit + 3);
+    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(32 * 1024), 0n);
+    const read = cached.getBytes(1, limit + 2);
+    await flushMicrotasks();
+    expect(backend.calls).toHaveLength(2);
+    for (const call of backend.calls) {
+      expect(call.size).toBeLessThanOrEqual(limit);
+      call.resolve(new Uint8Array(call.size).fill(call.offset === 0 ? 1 : 2));
+    }
+    const result = await read;
+    expect(result[0]).toBe(1);
+    expect(result[limit + 1]).toBe(2);
+  });
+
+  it("keeps a merged download alive for a reader of just one block", async () => {
+    const { backend, cached } = makeBackend();
+    const controller = new AbortController();
+    const read = cached.getBytes(0, 48, controller.signal);
+    await flushMicrotasks();
+    const other = cached.getBytes(17, 4);
+    controller.abort();
+    await expect(read).rejects.toThrow();
+    expect(backend.calls).toHaveLength(1);
+    expect(backend.calls[0].signal?.aborted).toBe(false);
+    backend.calls[0].resolve(Uint8Array.from({ length: 48 }, (_, i) => i));
+    expect(await other).toEqual(Uint8Array.of(17, 18, 19, 20));
+  });
+
+  it("cancels the merged request when all readers leave and allows a retry", async () => {
+    const { backend, cached } = makeBackend();
+    const controller = new AbortController();
+    const read = cached.getBytes(0, 48, controller.signal);
+    await flushMicrotasks();
+    controller.abort();
+    await expect(read).rejects.toThrow();
+    await flushMicrotasks();
+    expect(backend.calls[0].signal?.aborted).toBe(true);
+    backend.calls[0].reject(new Error("cancelled"));
+    const retry = cached.getBytes(0, 48);
+    await flushMicrotasks();
+    backend.calls[1].resolve(new Uint8Array(48));
+    await expect(retry).resolves.toHaveLength(48);
+  });
+
+  it("does not cache a truncated range", async () => {
+    const { backend, cached } = makeBackend();
+    const read = cached.getBytes(0, 32);
+    await flushMicrotasks();
+    backend.calls[0].resolve(new Uint8Array(31));
+    await expect(read).rejects.toThrow("Incomplete block range");
+    expect(cached.isCached(0, 16)).toBe(false);
   });
 
   it("deduplicates concurrent reads of the same block", async () => {

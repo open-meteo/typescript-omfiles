@@ -1,5 +1,8 @@
+import type { BlockBatch } from "./BlockBatch";
 import { InflightFetches } from "./InflightFetches";
 import { throwIfAborted } from "./utils";
+
+export const DEFAULT_BLOCK_SIZE = 32 * 1024;
 
 export type KeyKind = "string" | "bigint";
 
@@ -8,7 +11,7 @@ export type KeyKind = "string" | "bigint";
  * caller's: the block may be shared with other callers, and the cache cancels
  * the fetch only once none of them is waiting for it anymore.
  */
-export type BlockFetch = (signal: AbortSignal) => Promise<Uint8Array>;
+export type BlockFetch = ((signal: AbortSignal) => Promise<Uint8Array>) & { batch?: Pick<BlockBatch, "prepare"> };
 
 /**
  * Interface for a block-level cache.
@@ -47,7 +50,7 @@ export class LruBlockCache implements BlockCache {
   private readonly cache = new Map<bigint, Uint8Array>();
   private readonly inflight = new InflightFetches<bigint>();
 
-  constructor(blockSize: number = 64 * 1024, maxBlocks = 256) {
+  constructor(blockSize: number = DEFAULT_BLOCK_SIZE, maxBlocks = blockSize === DEFAULT_BLOCK_SIZE ? 512 : 256) {
     this._blockSize = blockSize;
     this.maxBlocks = maxBlocks;
   }
