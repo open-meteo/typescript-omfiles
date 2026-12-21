@@ -536,16 +536,17 @@ export class OmFileReader {
         const dataCount = Number(this.wasm.getValue(dataReadPtr + 8, "i64"));
         const chunkIndexPtr = dataReadPtr + 32; // offset(8), count(8), indexRange(16)
 
-        // Index reads already go through the cache. Start a separate prefetch
-        // traversal only when the first missing payload needs parallel I/O.
-        if (dataCount > 0 && prefetch && !this.backend.isCached?.(dataOffset, dataCount)) {
-          await this.decodePrefetch(decoderPtr, io);
-          prefetch = false;
-          throwIfAborted(signal);
-        }
-
         // Empty chunks decode to NaNs without a backend request.
-        const dataBlockPtr = dataCount === 0 ? 0 : await this._readDataBlock(dataOffset, dataCount, io);
+        let dataBlockPtr = dataCount === 0 ? 0 : this.copyCachedBlock(dataOffset, dataCount);
+        if (dataBlockPtr === undefined) {
+          // A multi-block range may already be resident.
+          if (prefetch && !this.backend.isCached?.(dataOffset, dataCount)) {
+            await this.decodePrefetch(decoderPtr, io);
+            prefetch = false;
+            throwIfAborted(signal);
+          }
+          dataBlockPtr = await this._readDataBlock(dataOffset, dataCount, io);
+        }
 
         try {
           const success = this.wasm.om_decoder_decode_chunks(
@@ -669,8 +670,8 @@ export class OmFileReader {
         const indexOffset = Number(this.wasm.getValue(indexReadPtr, "i64"));
         const indexCount = Number(this.wasm.getValue(indexReadPtr + 8, "i64"));
 
-        // Get bytes for index-read
-        const indexDataPtr = await this._readDataBlock(indexOffset, indexCount, io);
+        const indexDataPtr =
+          this.copyCachedBlock(indexOffset, indexCount) ?? (await this._readDataBlock(indexOffset, indexCount, io));
         let dataReadPtr = 0;
 
         try {
@@ -710,7 +711,7 @@ export class OmFileReader {
     return ptr;
   }
 
-  private fetchBlock(offset: number, size: number, io?: ReadIoOptions): Promise<Uint8Array> {
+  private validateRange(offset: number, size: number): void {
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -720,6 +721,17 @@ export class OmFileReader {
     ) {
       throw new RangeError("Invalid file range");
     }
+  }
+
+  private copyCachedBlock(offset: number, size: number): number | undefined {
+    if (!this.backend.getCachedBytes) return;
+    this.validateRange(offset, size);
+    const data = this.backend.getCachedBytes(offset, size);
+    return data && this.copyBlock(data, size);
+  }
+
+  private fetchBlock(offset: number, size: number, io?: ReadIoOptions): Promise<Uint8Array> {
+    this.validateRange(offset, size);
     return this.backend.getBytes(offset, size, io?.signal, io?.ioSizeMax);
   }
 

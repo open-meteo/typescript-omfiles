@@ -98,10 +98,17 @@ export class BrowserBlockCache implements BlockCache<string> {
   }
 
   has(key: string, refresh = false): boolean {
-    const url = this.resolveUrl(key);
-    if (!this.memCache.has(url)) return false;
-    if (refresh) this.refreshEvictionTimer(url);
-    return true;
+    return refresh ? this.getCached(key) !== undefined : this.memCache.has(this.resolveUrl(key));
+  }
+
+  getCached(key: string): Uint8Array | undefined {
+    return this.getMemoryBlock(this.resolveUrl(key));
+  }
+
+  private getMemoryBlock(url: string): Uint8Array | undefined {
+    const data = this.memCache.get(url);
+    if (data) this.refreshEvictionTimer(url);
+    return data;
   }
 
   blockSize(): number {
@@ -227,12 +234,8 @@ export class BrowserBlockCache implements BlockCache<string> {
     throwIfAborted(signal);
     const url = this.resolveUrl(key);
 
-    // Fast path: check in-memory cache first
-    const memCached = this.memCache.get(url);
-    if (memCached) {
-      this.refreshEvictionTimer(url);
-      return memCached;
-    }
+    const memCached = this.getMemoryBlock(url);
+    if (memCached) return memCached;
 
     return this.inflight.get(
       url,

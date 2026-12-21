@@ -30,6 +30,42 @@ describe("OmFileReader", () => {
     await backend.close();
   });
 
+  it("reads a resident index and payload without asynchronous requests", async () => {
+    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n);
+    reader = await OmFileReader.create(cached);
+    const getBytes = vi.spyOn(cached, "getBytes");
+    const options = {
+      type: OmDataType.FloatArray as const,
+      ranges: [
+        { start: 0, end: 1 },
+        { start: 0, end: 5 },
+      ],
+    };
+    expect(await reader.read(options)).toEqual(Float32Array.of(0, 1, 2, 3, 4));
+    expect(getBytes).not.toHaveBeenCalled();
+
+    vi.spyOn(cached, "getCachedBytes").mockReturnValueOnce(new Uint8Array(0));
+    await expect(reader.read(options)).rejects.toThrow(/incomplete file range/);
+  });
+
+  it("allows immediate cancellation before a resident read writes the output", async () => {
+    reader = await OmFileReader.create(BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n));
+    const controller = new AbortController();
+    const output = Float32Array.of(-1);
+    const read = reader.readInto({
+      type: OmDataType.FloatArray,
+      ranges: [
+        { start: 0, end: 1 },
+        { start: 0, end: 1 },
+      ],
+      output,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(read).rejects.toBe(controller.signal.reason);
+    expect(output[0]).toBe(-1);
+  });
+
   it("prefetches cold payloads once and skips the extra traversal on warm reads", async () => {
     const cache = new LruBlockCache(16);
     const cached = BlockCacheBackend.withBigIntKeys(backend, cache, 0n);

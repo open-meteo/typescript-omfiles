@@ -148,6 +148,17 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     return output;
   }
 
+  getCachedBytes(offset: number, size: number): Uint8Array | undefined {
+    const fileSize = this.cachedCount;
+    if (fileSize === null || !this.cache.getCached || offset < 0 || size <= 0 || offset + size > fileSize) return;
+    const { first, last } = this.blockIndices(offset, size, fileSize);
+    if (first !== last) return;
+    const block = this.cache.getCached(this.getBlockKey(first));
+    if (!block) return;
+    const { start } = this.getBlockRange(first, fileSize);
+    return block.subarray(offset - start, offset - start + size);
+  }
+
   isCached(offset: number, size: number): boolean {
     const fileSize = this.cachedCount;
     if (fileSize === null || !this.cache.has) return false;
