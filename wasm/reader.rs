@@ -2,8 +2,6 @@
 //! but must never retain a buffer pointer after advancing the operation.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod compat;
-
 use om_file_format_core::{
     array::{Element, IoLimits, ReadBatch, ReadPlan, Scratch},
     format::{
