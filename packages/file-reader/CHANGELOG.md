@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.1.0-alpha.1](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.21...v0.1.0-alpha.1) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* Custom prefetch backends must replace collectPrefetchTasks() with collectPrefetchRanges(). Existing browser cache entries are incompatible and will be downloaded again.
+
+### Features
+
+* build the standalone WASM package with the Rust core ([#169](https://github.com/open-meteo/typescript-omfiles/issues/169)) ([ba13c35](https://github.com/open-meteo/typescript-omfiles/commit/ba13c350d6a784bcd827b6422d0ad83bda2eea9c))
+
+
+### Bug Fixes
+
+* decode FPX64 arrays with the corrected C reader ([#160](https://github.com/open-meteo/typescript-omfiles/issues/160)) ([0cab881](https://github.com/open-meteo/typescript-omfiles/commit/0cab881a649b81447bdd296980dbb8edf2281805))
+* validate reader selections and correct resource management ([#157](https://github.com/open-meteo/typescript-omfiles/issues/157)) ([fe2d97f](https://github.com/open-meteo/typescript-omfiles/commit/fe2d97f79273f31c1f444eb22ca9691b51bac35d))
+
+
+### Performance Improvements
+
+* coalesce adjacent cache misses and reduce default blocks to 32 KiB ([#164](https://github.com/open-meteo/typescript-omfiles/issues/164)) ([97dde60](https://github.com/open-meteo/typescript-omfiles/commit/97dde600bd1d09a0311772afaa7e40c054e67321))
+* optimize hierarchical lookup and cached reads ([#158](https://github.com/open-meteo/typescript-omfiles/issues/158)) ([5137e58](https://github.com/open-meteo/typescript-omfiles/commit/5137e585efa8b6ee8965a347c9430d1fb1fe0c23))
+* read eviction metadata from browser cache keys and remove obsolete blocks ([#165](https://github.com/open-meteo/typescript-omfiles/issues/165)) ([c231e75](https://github.com/open-meteo/typescript-omfiles/commit/c231e75c27743163d6601da371576a10cb58d4b1))
+* read resident cache blocks and in-memory files synchronously ([#168](https://github.com/open-meteo/typescript-omfiles/issues/168)) ([b9041f5](https://github.com/open-meteo/typescript-omfiles/commit/b9041f58b5c997f7dbebc215110c182799d0a6dc))
+* reuse the HTTP file size when opening cached readers ([#167](https://github.com/open-meteo/typescript-omfiles/issues/167)) ([ef41fe2](https://github.com/open-meteo/typescript-omfiles/commit/ef41fe2f91c58882a84d0598d9deb8c7260888bc))
+
+
+### Miscellaneous Chores
+
+* release 0.1.0-alpha.1 ([#177](https://github.com/open-meteo/typescript-omfiles/issues/177)) ([ae5edaf](https://github.com/open-meteo/typescript-omfiles/commit/ae5edaf5b17e67987db24059fa0a2d53cc3fb53a))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @openmeteo/file-format-wasm bumped from ^0.0.21 to ^0.1.0-alpha.1
+
 ## [0.0.21](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.20...v0.0.21) (2026-10-29)
 
 

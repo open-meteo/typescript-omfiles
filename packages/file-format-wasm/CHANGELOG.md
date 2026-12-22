@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.0-alpha.1](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.21...v0.1.0-alpha.1) (2026-12-22)
+
+
+### Features
+
+* build the standalone WASM package with the Rust core ([#169](https://github.com/open-meteo/typescript-omfiles/issues/169)) ([ba13c35](https://github.com/open-meteo/typescript-omfiles/commit/ba13c350d6a784bcd827b6422d0ad83bda2eea9c))
+
+
+### Bug Fixes
+
+* decode FPX64 arrays with the corrected C reader ([#160](https://github.com/open-meteo/typescript-omfiles/issues/160)) ([0cab881](https://github.com/open-meteo/typescript-omfiles/commit/0cab881a649b81447bdd296980dbb8edf2281805))
+
+
+### Miscellaneous Chores
+
+* release 0.1.0-alpha.1 ([#177](https://github.com/open-meteo/typescript-omfiles/issues/177)) ([ae5edaf](https://github.com/open-meteo/typescript-omfiles/commit/ae5edaf5b17e67987db24059fa0a2d53cc3fb53a))
+
 ## [0.0.21](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.20...v0.0.21) (2026-10-29)
 
 
