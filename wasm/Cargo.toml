@@ -7,7 +7,7 @@ publish = false
 [lib]
 name = "om_file_format"
 crate-type = ["cdylib"]
-path = "compat.rs"
+path = "reader.rs"
 
 [dependencies]
 om-file-format-core = { path = "om-file-format-core" }

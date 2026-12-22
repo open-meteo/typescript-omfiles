@@ -4,7 +4,15 @@ JavaScript/TypeScript bindings for the [Open-Meteo File Format](https://github.c
 
 ## Overview
 
-This library provides JavaScript/TypeScript bindings to the OmFileFormat C library through WebAssembly. It enables efficient reading of OmFile data in web browsers and Node.js environments.
+The reader uses the Rust OM core through WebAssembly. Use `await OmFileReader.create(backend)`
+to open a file. Concurrent readers share one runtime.
+
+### Migrating from the pointer-based reader
+
+Replace `initWasm()` and direct construction with `await OmFileReader.create(backend)`.
+The reader no longer exports `getWasmModule()`.
+For direct access to the pointer API, use the default factory from
+`@openmeteo/file-format-wasm`. Each factory call creates an independent heap.
 
 ## Features
 
