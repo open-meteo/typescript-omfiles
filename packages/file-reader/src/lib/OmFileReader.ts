@@ -1,4 +1,4 @@
-import type { OmFileReaderBackend, ReadIoOptions } from "./backends/OmFileReaderBackend";
+import type { CachedBytes, OmFileReaderBackend, ReadIoOptions } from "./backends/OmFileReaderBackend";
 import {
   OffsetSize,
   OmDataType,
@@ -741,11 +741,22 @@ export class OmFileReader {
     return this.copyBlock(data, size);
   }
 
-  private copyBlock(data: Uint8Array, size: number): number {
-    if (data.byteLength !== size) throw new Error("Backend returned an incomplete file range");
-    const ptr = this.allocate(data.length);
+  private copyBlock(data: CachedBytes, size: number): number {
+    const contiguous = ArrayBuffer.isView(data);
+    const length = contiguous ? data.byteLength : data.reduce((n, block) => n + block.byteLength, 0);
+    if (length !== size) throw new Error("Backend returned an incomplete file range");
+    const ptr = this.allocate(size);
     try {
-      this.wasm.HEAPU8.set(data, ptr);
+      if (contiguous) {
+        this.wasm.HEAPU8.set(data, ptr);
+      } else {
+        const target = this.wasm.HEAPU8.subarray(ptr, ptr + size);
+        let cursor = 0;
+        for (const block of data) {
+          target.set(block, cursor);
+          cursor += block.byteLength;
+        }
+      }
       return ptr;
     } catch (error) {
       this.wasm._free(ptr);

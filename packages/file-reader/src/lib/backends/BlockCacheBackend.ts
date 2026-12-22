@@ -2,7 +2,7 @@ import { BlockBatch } from "../BlockBatch";
 import type { OffsetSize } from "../types";
 import { BlockCache } from "../BlockCache";
 import { createLimiter, DEFAULT_IO_SIZE_MAX, throwIfAborted } from "../utils";
-import type { OmFileReaderBackend, PrefetchTask, ReadIoOptions } from "./OmFileReaderBackend";
+import type { CachedBytes, OmFileReaderBackend, PrefetchTask, ReadIoOptions } from "./OmFileReaderBackend";
 
 /**
  * Wraps a backend for caching blocks of data.
@@ -148,15 +148,24 @@ export class BlockCacheBackend<K> implements OmFileReaderBackend {
     return output;
   }
 
-  getCachedBytes(offset: number, size: number): Uint8Array | undefined {
+  getCachedBytes(offset: number, size: number): CachedBytes | undefined {
     const fileSize = this.cachedCount;
     if (fileSize === null || !this.cache.getCached || offset < 0 || size <= 0 || offset + size > fileSize) return;
     const { first, last } = this.blockIndices(offset, size, fileSize);
-    if (first !== last) return;
-    const block = this.cache.getCached(this.getBlockKey(first));
-    if (!block) return;
-    const { start } = this.getBlockRange(first, fileSize);
-    return block.subarray(offset - start, offset - start + size);
+    const blocks: Uint8Array[] | undefined = first === last ? undefined : [];
+    // Blocks are numbered backwards from EOF.
+    for (let block = last; block >= first; block--) {
+      const bytes = this.cache.getCached(this.getBlockKey(block));
+      if (!bytes) return;
+      const { start, end } = this.getBlockRange(block, fileSize);
+      if (bytes.length !== end - start) throw new Error("Cache returned an incomplete block");
+      const from = Math.max(start, offset);
+      const to = Math.min(end, offset + size);
+      const view = from === start && to === end ? bytes : bytes.subarray(from - start, to - start);
+      if (!blocks) return view;
+      blocks.push(view);
+    }
+    return blocks;
   }
 
   isCached(offset: number, size: number): boolean {

@@ -39,8 +39,9 @@ describe("OmFileReader", () => {
     expect(range?.buffer).toBe(bytes.buffer);
   });
 
-  it("reads a resident index and payload without asynchronous requests", async () => {
-    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n);
+  it.each([4, 256])("reads a resident index and payload synchronously with %i-byte blocks", async (size) => {
+    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(size), 0n);
+    await cached.getBytes(0, await cached.count());
     reader = await OmFileReader.create(cached);
     const getBytes = vi.spyOn(cached, "getBytes");
     const options = {
@@ -52,9 +53,20 @@ describe("OmFileReader", () => {
     };
     expect(await reader.read(options)).toEqual(Float32Array.of(0, 1, 2, 3, 4));
     expect(getBytes).not.toHaveBeenCalled();
+  });
 
-    vi.spyOn(cached, "getCachedBytes").mockReturnValueOnce(new Uint8Array(0));
-    await expect(reader.read(options)).rejects.toThrow(/incomplete file range/);
+  it.each([
+    ["short view", () => new Uint8Array(0)],
+    ["short blocks", (size: number) => [new Uint8Array(size - 1)]],
+    ["oversized blocks", (size: number) => [new Uint8Array(size), Uint8Array.of(1)]],
+  ] as const)("rejects a cached range with %s", async (_, response) => {
+    reader = await OmFileReader.create(backend);
+    vi.spyOn(backend, "getCachedBytes").mockImplementationOnce((_, size) => response(size));
+    const ranges = [
+      { start: 0, end: 1 },
+      { start: 0, end: 5 },
+    ];
+    await expect(reader.read({ type: OmDataType.FloatArray, ranges })).rejects.toThrow(/incomplete file range/);
   });
 
   it("allows immediate cancellation before a resident read writes the output", async () => {
