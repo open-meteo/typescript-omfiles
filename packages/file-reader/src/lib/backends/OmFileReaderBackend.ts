@@ -8,6 +8,8 @@ export interface ReadIoOptions {
 
 export type PrefetchTask = () => Promise<void>;
 
+export type CachedBytes = Uint8Array | readonly Uint8Array[];
+
 export interface OmFileReaderBackend {
   /**
    * Get bytes from the backend at the specified offset and size
@@ -18,11 +20,8 @@ export interface OmFileReaderBackend {
    */
   getBytes(offset: number, size: number, signal?: AbortSignal, ioSizeMax?: number): Promise<Uint8Array>;
 
-  /** Borrow a resident range for immediate use, or return undefined to fall back to getBytes. */
-  getCachedBytes?(offset: number, size: number): Uint8Array | undefined;
-
-  /** Borrow a resident multi-block range in file order for immediate copying. */
-  getCachedBlocks?(offset: number, size: number): Uint8Array[] | undefined;
+  /** Borrow the full range as one view or several in file order. Return undefined on a cache miss. */
+  getCachedBytes?(offset: number, size: number): CachedBytes | undefined;
 
   /** A hint to skip speculative prefetch, including ranges spanning multiple blocks. */
   isCached?(offset: number, size: number): boolean;
