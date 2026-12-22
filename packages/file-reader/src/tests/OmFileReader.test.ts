@@ -39,8 +39,9 @@ describe("OmFileReader", () => {
     expect(range?.buffer).toBe(bytes.buffer);
   });
 
-  it("reads a resident index and payload without asynchronous requests", async () => {
-    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(256), 0n);
+  it.each([4, 256])("reads a resident index and payload synchronously with %i-byte blocks", async (size) => {
+    const cached = BlockCacheBackend.withBigIntKeys(backend, new LruBlockCache(size), 0n);
+    await cached.getBytes(0, await cached.count());
     reader = await OmFileReader.create(cached);
     const getBytes = vi.spyOn(cached, "getBytes");
     const options = {

@@ -52,12 +52,25 @@ describe("BlockCacheBackend – shared block fetches", () => {
     await Promise.all(tasks.map((task) => task()));
     expect(cached.isCached(3, 16)).toBe(true);
     expect(cached.isCached(2, 17)).toBe(false);
+    expect(cached.getCachedBlocks(2, 17)).toBeUndefined();
     expect(cached.isCached(3, 17)).toBe(false);
     expect(cached.getCachedBytes(3, 16)).toEqual(bytes.slice(3, 19));
     expect(cached.getCachedBytes(0, 3)).toBeUndefined();
     expect(await cached.getBytes(1, 32)).toEqual(bytes.slice(1, 33));
     expect(cached.getCachedBytes(1, 2)).toEqual(bytes.slice(1, 3));
     expect(cached.getCachedBytes(2, 2)).toBeUndefined();
+    expect(cached.getCachedBlocks(1, 32)).toEqual([bytes.slice(1, 3), bytes.slice(3, 19), bytes.slice(19, 33)]);
+  });
+
+  it("falls back on a missing middle block and rejects an incomplete one", async () => {
+    const cache = new LruBlockCache(16);
+    const cached = BlockCacheBackend.withBigIntKeys(new FileBackend(new Uint8Array(48)), cache, 0n);
+    await cached.getBytes(0, 16);
+    await cached.getBytes(32, 16);
+    expect(cached.getCachedBlocks(0, 48)).toBeUndefined();
+
+    await cache.get(1n, () => Promise.resolve(new Uint8Array(15)));
+    expect(() => cached.getCachedBlocks(0, 48)).toThrow(/incomplete block/);
   });
 
   it("schedules only missing blocks once per operation, even for overlapping ranges", async () => {

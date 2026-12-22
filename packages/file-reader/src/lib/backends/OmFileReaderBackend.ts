@@ -21,6 +21,9 @@ export interface OmFileReaderBackend {
   /** Borrow a resident range for immediate use, or return undefined to fall back to getBytes. */
   getCachedBytes?(offset: number, size: number): Uint8Array | undefined;
 
+  /** Borrow a resident multi-block range in file order for immediate copying. */
+  getCachedBlocks?(offset: number, size: number): Uint8Array[] | undefined;
+
   /** A hint to skip speculative prefetch, including ranges spanning multiple blocks. */
   isCached?(offset: number, size: number): boolean;
 
