@@ -13,6 +13,7 @@ jobs:
       issues: write
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: googleapis/release-please-action@v5
         id: release
@@ -40,3 +41,5 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: npm run build
       - run: npm run publish:all
+        env:
+          npm_config_tag: ${{ contains(needs.release-please.outputs.version, '-') && 'next' || 'latest' }}
