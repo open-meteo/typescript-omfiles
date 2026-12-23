@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.1-alpha.1](https://github.com/open-meteo/typescript-omfiles/compare/v0.1.0-alpha.1...v0.1.1-alpha.1) (2026-12-23)
+
+
+### Performance Improvements
+
+* copy resident cache blocks directly into WASM ([#180](https://github.com/open-meteo/typescript-omfiles/issues/180)) ([8865884](https://github.com/open-meteo/typescript-omfiles/commit/88658844994a900903318a791aedf5f8f53d577f))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @openmeteo/file-format-wasm bumped from ^0.1.0-alpha.1 to ^0.1.1-alpha.1
+
 ## [0.1.0-alpha.1](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.21...v0.1.0-alpha.1) (2026-12-22)
 
 
