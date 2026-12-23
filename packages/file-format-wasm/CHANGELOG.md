@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.1.1-alpha.1](https://github.com/open-meteo/typescript-omfiles/compare/v0.1.0-alpha.1...v0.1.1-alpha.1) (2026-12-23)
+
 ## [0.1.0-alpha.1](https://github.com/open-meteo/typescript-omfiles/compare/v0.0.21...v0.1.0-alpha.1) (2026-12-22)
 
 
